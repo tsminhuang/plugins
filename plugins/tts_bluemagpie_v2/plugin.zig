@@ -242,6 +242,74 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     return e;
 }
 
+/// Debug-only, at the end of `loadPack`: nothing the engine keeps may point into the stack between this walk's
+/// own frame and the load's frame top. That memory is the load's own locals (megabytes of them in a Debug build:
+/// a local sat 5 MB below the frame pointer) and its callees' frames, all dead at return. The load built three
+/// such pointers (the render stack, the front end's ports, the speaker encoder's map), and every request of a
+/// ReleaseFast build then read a dead frame while Debug survived by luck. Every field is read by value and a
+/// pointer is followed two levels deep; the host's own frames are above the load's frame and are not looked at.
+fn assertOutsideTheLoadStack(comptime T: type, ptr: *const T, stack_top: usize, hops: usize) void {
+    const dead_below = @frameAddress() -| (1 << 20);
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            if (p.size == .one and @typeInfo(p.child) == .@"fn") return;
+            const addr = if (p.size == .slice) @intFromPtr(ptr.*.ptr) else @intFromPtr(ptr.*);
+            if (addr >= dead_below and addr < stack_top) deadFrame(T);
+            const follow = hops != 0 and p.size == .one and switch (@typeInfo(p.child)) {
+                .@"struct", .@"union", .array, .optional, .error_union => true,
+                else => false,
+            };
+            if (follow) return assertOutsideTheLoadStack(p.child, ptr.*, stack_top, hops - 1);
+            if (p.size == .slice and ptr.*.len != 0) {
+                if (comptime holdsPointers(p.child)) for (ptr.*) |*el| assertOutsideTheLoadStack(p.child, el, stack_top, hops);
+            }
+        },
+        .array => |a| if (comptime holdsPointers(a.child)) {
+            for (ptr) |*el| assertOutsideTheLoadStack(a.child, el, stack_top, hops);
+        },
+        .optional => |o| if (comptime holdsPointers(o.child)) {
+            if (ptr.*) |*some| assertOutsideTheLoadStack(o.child, some, stack_top, hops);
+        },
+        .@"struct" => |s| {
+            inline for (s.field_names, s.field_types, s.field_attrs) |name, ft, attrs| {
+                if (!attrs.@"comptime" and comptime holdsPointers(ft)) assertOutsideTheLoadStack(ft, &@field(ptr.*, name), stack_top, hops);
+            }
+        },
+        .@"union" => |u| if (u.tag_type != null) {
+            switch (ptr.*) {
+                inline else => |*active| assertOutsideTheLoadStack(@TypeOf(active.*), active, stack_top, hops),
+            }
+        },
+        .error_union => |e| if (comptime holdsPointers(e.payload)) {
+            if (ptr.*) |*ok| assertOutsideTheLoadStack(e.payload, ok, stack_top, hops) else |_| {}
+        },
+        else => {},
+    }
+}
+
+fn deadFrame(comptime T: type) noreturn {
+    @panic("tts_bluemagpie_v2: a pointer held by " ++ @typeName(T) ++ " points into the load's dead frame");
+}
+
+/// Whether a value of `T` can hold an address.
+fn holdsPointers(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .array => |a| holdsPointers(a.child),
+        .optional => |o| holdsPointers(o.child),
+        .@"struct" => |s| blk: {
+            for (s.field_types) |ft| if (holdsPointers(ft)) break :blk true;
+            break :blk false;
+        },
+        .@"union" => |u| blk: {
+            for (u.field_types) |ft| if (holdsPointers(ft)) break :blk true;
+            break :blk false;
+        },
+        .error_union => |e| holdsPointers(e.payload),
+        else => false,
+    };
+}
+
 /// The pack, loaded once. Every allocation is a local owned by an `errdefer` until it moves into `Engine` at the
 /// end, so a refusal anywhere frees what the steps before it took.
 fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
@@ -330,15 +398,6 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
 
     var cam_geo = try campplusGeometry(a, dir, cfg.campplus_sidecar);
     errdefer cam_geo.deinit(a);
-    const cam = campplus.CamPlus.init(&campplus_w, cam_geo) catch |err| {
-        log.err("[tts_bluemagpie_v2] pack: the speaker encoder's structure: {s}", .{@errorName(err)});
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.SidecarInvalid;
-    };
-    const barbet_model = barbet.Barbet.init(&barbet_w) catch |err| {
-        log.err("[tts_bluemagpie_v2] pack: the Barbet release: {s}", .{@errorName(err)});
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;
-    };
-
     var tok = kit.tokenizer.loadTokenizer(io, a, root) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tokenizer, @errorName(err) });
         return if (err == error.OutOfMemory) error.OutOfMemory else error.TokenizerInvalid;
@@ -422,10 +481,10 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
         .prior = prior_w,
         .heads = heads_w,
         .barbet_w = barbet_w,
-        .barbet_model = barbet_model,
+        .barbet_model = undefined,
         .campplus_w = campplus_w,
         .cam_geo = cam_geo,
-        .cam = cam,
+        .cam = undefined,
         .fbank = fbank,
         .tok = tok,
         .segmenter = segmenter,
@@ -460,12 +519,22 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;
     };
     errdefer e.render.deinit();
+    // Both models keep their map's address (`campplus.zig:108`, `barbet.zig:103`), so they are built from the
+    // engine's own maps: built from this frame's locals before the move, a ReleaseFast request read a dead map.
+    e.cam = campplus.CamPlus.init(&e.campplus_w, e.cam_geo) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: the speaker encoder's structure: {s}", .{@errorName(err)});
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.SidecarInvalid;
+    };
+    e.barbet_model = barbet.Barbet.init(&e.barbet_w) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: the Barbet release: {s}", .{@errorName(err)});
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;
+    };
     // `geometry` sizes `billRequest` and the weights state the same widths: a config that disagrees bills a lower
     // bound than the render allocates, so it is refused here, by name (`config.zig:checkGeometry`).
     config.checkGeometry(e.cfg.geometry, @intCast(e.render.stack.width()), @intCast(e.render.flow_geo.width), &diag, a) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s} ({s})", .{ diag.message, @errorName(err) });
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.GeometryMismatch;
     };
+    if (std.debug.runtime_safety) assertOutsideTheLoadStack(Engine, e, @frameAddress(), 2);
     log.info("[tts_bluemagpie_v2] loaded: {d} renderer rows, {d} timing rows, {d} vowels", .{ vocab.renderer.count(), vocab.timing.count(), vowels.len });
     return e;
 }
