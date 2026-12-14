@@ -483,7 +483,8 @@ pub fn fallback(phone: []const u8, vocab: *const plan.Vocab) ?[]const u8 {
     if (tlBase(phone)) |row| {
         var buf: [8]u8 = undefined;
         const name = std.fmt.bufPrint(&buf, "nan_u{d:0>3}", .{row}) catch return null;
-        if (vocab.get(name) != null) return name;
+        // The map's own key: `buf` is this frame's.
+        if (vocab.getEntry(name)) |e| return e.key_ptr.*;
         // The reference's `tl_base.get(x) or unstressed(x)` does not re-check the row; a pack that lacks it
         // would fail in `sequence`, so this file treats it as absent.
         return null;
@@ -632,6 +633,23 @@ test "tts_bluemagpie_v2 frontend_plan: the tag, the Tâi-lô marker and the symb
     try testing.expectEqualStrings("nan_u217", fallback("nan_u322", &v).?);
     try testing.expectEqualStrings("en_AA", fallback("en_AA1", &v).?);
     try testing.expect(fallback("x", &v) == null);
+}
+
+test "tts_bluemagpie_v2 frontend_plan: a fallback's name outlives the call that found it" {
+    var v: plan.Vocab = .empty;
+    defer v.deinit(testing.allocator);
+    try v.put(testing.allocator, "nan_u217", 0);
+
+    const name = fallback("nan_u322", &v).?;
+    overwriteTheFrameBelow();
+    try testing.expectEqualStrings("nan_u217", name);
+}
+
+/// Writes over the stack a returned call's frame occupied.
+fn overwriteTheFrameBelow() void {
+    var pad: [512]u8 = undefined;
+    @memset(&pad, 0x55);
+    std.mem.doNotOptimizeAway(&pad);
 }
 
 test "tts_bluemagpie_v2 frontend_plan: the number reader's integer scan and its sentences" {
