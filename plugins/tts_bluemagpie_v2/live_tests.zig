@@ -2,5 +2,5 @@
 //! in zig-out/bin/live-test. MLX-free tests stay in the files themselves and run with `zig build test`.
 
 comptime {
-    _ = @import("plugin.zig");
+    _ = @import("ops.zig");
 }
