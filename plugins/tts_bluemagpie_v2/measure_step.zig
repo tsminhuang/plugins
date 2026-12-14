@@ -1,6 +1,6 @@
 //! One body through the plugin's own entry points (`table.load`, `table.step`, `table.encode`), as the host does: the
-//! verdict, the samples, the wall, the MLX peak above the loaded model, the bill the scheduler would reserve and the
-//! grant it is judged against.
+//! load's wall and bill, the verdict, the samples, the step's wall, the MLX peak above the loaded model, the bill the
+//! scheduler would reserve and the grant it is judged against.
 //!
 //!     zig build measure-step -- <pack dir> <body json> [grant MiB]
 
@@ -51,10 +51,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const gpu = mlx.mlx_default_gpu_stream_new();
     var ctx = abi.LoadCtx{ .model_dir = abi.Str.of(root), .dir = &dir, .machine = &machine, .stream = .{ .ctx = gpu.ctx } };
     var verdict: abi.Verdict = .{};
+    const t_load = nowMs(io);
     const e = plugin.table.load(&ctx, &verdict) orelse {
         std.debug.print("LOAD REFUSED {s}: {s}\n", .{ @tagName(verdict.code), verdict.why.slice() });
         return;
     };
+    const load_ms = nowMs(io) - t_load;
+    const load_bill = plugin.table.bill_load(&dir, &machine);
     defer plugin.table.unload(e);
 
     var base: usize = 0;
