@@ -132,8 +132,11 @@ EXTRA_WORDS = ['tiktok', 'elon', 'uniqlo', 'zzyzx', 'qatar', 'k8s', 'kamala', 'u
                'café\'s', 'x', 'X', 'a.', 'hello.', "'", "''"]
 
 UNICODE_WORDS = ['café', 'naïve', 'ＡＢＣ', 'ÉCOLE', 'Über', 'İstanbul', 'e\u0301', '\U0001F600',
-                 '\U00020000', '\U0001D54F', '\u00df', '\u0130', '\u212a']
-WORDS = list(dict.fromkeys(WORDS + EXTRA_WORDS + UNICODE_WORDS))
+                 '\U00020000', '\U0001D54F', '\u00df', '\u0130', '\u212a', 'ẞ', 'Ⅰ', 'Ǆ', 'ǅ']
+# The uppercase form of each holds ASCII letters (`english.py:33` over the word as given): the ligatures and the
+# letters that uppercase into an ASCII one.
+UPPER_WORDS = ['ﬁle', 'ﬀ', 'ﬂ', 'ﬃ', 'ﬄ', 'ﬅ', 'ﬆ', 'ŉ', 'ǰ', 'ẚ', 'ı', 'ſ']
+WORDS = list(dict.fromkeys(WORDS + EXTRA_WORDS + UNICODE_WORDS + UPPER_WORDS))
 
 
 def sha256(path):
@@ -176,12 +179,14 @@ def load(run):
 
 
 class Stub:
-    """The letter-to-phone model, stood in by the recorded n-best (`english_g2p.py:69-71`)."""
+    """The letter-to-phone model, stood in by the recorded n-best (`english_g2p.py:69-71`), noting every key it is asked for."""
 
     def __init__(self, table):
         self.table = table
+        self.keys = []
 
     def nbest(self, w, k=4):
+        self.keys.append(w)
         return [(list(p), 0.0) for p in self.table.get(w, [])][:k]
 
 
@@ -193,10 +198,15 @@ def cases(english, stress, g2p):
     for word in WORDS:
         ph, how = lex.phones(word)
         a, ahow = reader.alts(word)
+        asked = list(reader.g2p.keys)                     # where the reference ran the model for `alts`
+        reader.g2p.keys.clear()
+        split_at = reader.split_at(word)
         out.append(dict(word=word, phones=ph, how=how,
+                        # what the engine (`engine.py:708`) and the code-switch front end (`frontend_cs.py:33`) read of the word
+                        stressed=lex1.read(word, spell_unknown=True), spelled=lex.spell(word),
                         alts=a if a is not None else None, alts_how=ahow,
                         nbest=MODEL_NBEST.get(g2p.key(word), []),
-                        split_at=reader.split_at(word)))
+                        asked=asked, split_at=split_at, split_asked=list(reader.g2p.keys)))
     return out
 
 

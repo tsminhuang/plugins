@@ -97,6 +97,16 @@ pub const Alternatives = struct {
 /// The out-of-vocabulary model's n-best: candidates best first, each a list of `AA` / `AA1` symbols.
 pub const Nbest = []const []const []const u8;
 
+/// The out-of-vocabulary model behind `Reader.nbest` (`english_g2p.py:69-71`). `ask` returns its candidates for `key`,
+/// the word's table key (`english_g2p.py:32-33`), which is what the reference hands the model. A reading asks at most
+/// once, and only when its cascade reaches `nbest` and the tables hold nothing for the word: a dictionary word, a
+/// name in `extra.dict` or a tabled word never runs the model. `a` is the reading's arena, freed when it returns: the
+/// candidates are allocated there, and `key` lives for the call only.
+pub const Source = struct {
+    ctx: *anyopaque,
+    ask: *const fn (ctx: *anyopaque, a: std.mem.Allocator, key: []const u8) Error!Nbest,
+};
+
 // ── static tables ───────────────────────────────────────────────────────────────────────────────────────────────
 
 /// `english.py:15-16`: the letter names, unstressed. `LETTERS1` (`english_stress.py:19-24`) puts `1` on the first
@@ -312,6 +322,45 @@ fn appendLetter(out: *std.ArrayList(u8), a: std.mem.Allocator, letter: u8, stres
         marked = marked or say;
         try out.append(a, symbolCode(name).? | (if (say) @as(u8, 0x80) else 0));
     }
+}
+
+/// The code points whose uppercase form holds ASCII letters besides the ASCII letters, and those letters: the simple
+/// mappings of `UnicodeData.txt` (`ı`, `ſ`) and the Latin expansions of `SpecialCasing.txt` (`ß`, the ligatures, `ŉ`,
+/// `ǰ`, `ẚ`, whose apostrophes and caron are not letters).
+const upper_letters = [_]struct { cp: u21, letters: []const u8 }{
+    .{ .cp = 0xDF, .letters = "ss" },
+    .{ .cp = 0x131, .letters = "i" },
+    .{ .cp = 0x149, .letters = "n" },
+    .{ .cp = 0x17F, .letters = "s" },
+    .{ .cp = 0x1F0, .letters = "j" },
+    .{ .cp = 0x1E9A, .letters = "a" },
+    .{ .cp = 0xFB00, .letters = "ff" },
+    .{ .cp = 0xFB01, .letters = "fi" },
+    .{ .cp = 0xFB02, .letters = "fl" },
+    .{ .cp = 0xFB03, .letters = "ffi" },
+    .{ .cp = 0xFB04, .letters = "ffl" },
+    .{ .cp = 0xFB05, .letters = "st" },
+    .{ .cp = 0xFB06, .letters = "st" },
+};
+
+/// `[p for c in word.upper() if c in LETTERS for p in LETTERS[c].split()]` (`english.py:33`, `english_stress.py:90`)
+/// over the word as given. Unlike `spell`, which reads the lowered word the cascades work on, this keeps what
+/// uppercasing loses or expands (`ẞ` gives nothing, `ß` two S's, `İstanbul` no I).
+fn spellUpper(a: std.mem.Allocator, word: []const u8, stress: bool) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it: []const u8 = word;
+    while (it.len > 0) {
+        const next = utf8Step(it);
+        if (next.cp >= 'a' and next.cp <= 'z') {
+            try appendLetter(&out, a, @intCast(next.cp - 'a'), stress);
+        } else if (next.cp >= 'A' and next.cp <= 'Z') {
+            try appendLetter(&out, a, @intCast(next.cp - 'A'), stress);
+        } else for (upper_letters) |e| {
+            if (e.cp == next.cp) for (e.letters) |c| try appendLetter(&out, a, c - 'a', stress);
+        }
+        it = next.rest;
+    }
+    return out.items;
 }
 
 // ── CamelCase (`english.py:52-56`) ──────────────────────────────────────────────────────────────────────────────
@@ -738,7 +787,7 @@ pub const Lexicon = struct {
     }
 
     /// `english_g2p.py:69-71`: at most four candidates, the table's when it has any, else the model's.
-    fn nbestOf(self: *const Lexicon, a: std.mem.Allocator, w: []const u8, input: Nbest) Error![]const []const u8 {
+    fn nbestOf(self: *const Lexicon, a: std.mem.Allocator, w: []const u8, src: Source) Error![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         if (find(self.nbest, w)) |payload| {
             const count = payload[0];
@@ -750,6 +799,7 @@ pub const Lexicon = struct {
             }
         }
         if (out.items.len == 0) { // `out if out or self.g2p is None else ...`
+            const input = try src.ask(src.ctx, a, w);
             for (input[0..@min(input.len, 4)]) |cand| {
                 var codes: std.ArrayList(u8) = .empty;
                 for (cand) |symbol| try codes.append(a, try packedCode(symbol));
@@ -768,9 +818,9 @@ pub const Lexicon = struct {
     const Packed = struct { list: [][]const u8, how: How };
 
     /// `english_g2p.py:79-100`: the compound referee. `ph` is the lexicon's own reading of the pair.
-    fn compound(self: *const Lexicon, a: std.mem.Allocator, w: []const u8, ph: []const u8, input: Nbest) Error!Packed {
+    fn compound(self: *const Lexicon, a: std.mem.Allocator, w: []const u8, ph: []const u8, src: Source) Error!Packed {
         if (self.extraPhones(w)) |p| return .{ .list = try onePhones(a, p), .how = .extra };
-        const nb = try self.nbestOf(a, w, input);
+        const nb = try self.nbestOf(a, w, src);
         if (nb.len == 0) return .{ .list = try onePhones(a, ph), .how = .compound };
         const lw = try loweredOf(a, w, false);
         const top = try unstress(a, nb[0]);
@@ -834,10 +884,10 @@ pub const Lexicon = struct {
     }
 
     /// `english_g2p.py:116-135`.
-    fn altsImpl(self: *const Lexicon, a: std.mem.Allocator, word: []const u8, input: Nbest) Error!Packed {
+    fn altsImpl(self: *const Lexicon, a: std.mem.Allocator, word: []const u8, src: Source) Error!Packed {
         if (try self.read(a, word, .stressed, 0)) |r| {
             if (r.how != .compound) return .{ .list = try onePhones(a, r.phones), .how = r.how };
-            return self.compound(a, try keyOf(a, word), r.phones, input);
+            return self.compound(a, try keyOf(a, word), r.phones, src);
         }
         const w = try keyOf(a, word);
         if (self.extraPhones(w)) |p| return .{ .list = try onePhones(a, p), .how = .extra };
@@ -851,7 +901,7 @@ pub const Lexicon = struct {
         }
         var out: std.ArrayList([]const u8) = .empty;
         var how: How = .g2p;
-        const nb = try self.nbestOf(a, w, input);
+        const nb = try self.nbestOf(a, w, src);
         if (self.votedPhones(w)) |v| {
             try out.append(a, v);
             for (nb) |p| if (!std.mem.eql(u8, p, v)) try out.append(a, p);
@@ -884,11 +934,38 @@ pub const Lexicon = struct {
         return .{ .phones = try convert(a, r.phones), .how = r.how };
     }
 
-    /// `Reader.alts`: the stressed readings the engine may use, best first, and how the reference reached the first.
-    pub fn alts(self: *const Lexicon, a: std.mem.Allocator, word: []const u8, nbest: Nbest) Error!Alternatives {
+    /// `english.Lexicon.spell` (`english.py:32-33`): the word's letter names, unstressed, as `frontend_cs.py:33` reads
+    /// a word the cascade cannot (`spell_unknown=True`, the serve path's setting). No phone when the word's uppercase
+    /// form has no ASCII letter, which the front end refuses as `unreadable_latin_token`.
+    pub fn spelling(self: *const Lexicon, a: std.mem.Allocator, word: []const u8) Error![]Phone {
+        var arena_state = std.heap.ArenaAllocator.init(self.a);
+        defer arena_state.deinit();
+        return convert(a, try spellUpper(arena_state.allocator(), word, false));
+    }
+
+    /// `StressLexicon.read(word, spell_unknown=True)` (`english_stress.py:92-97`): the stressed reading, its letter
+    /// names when the cascade cannot, which `engine.py:708-711` compares with the front end's phones; null when
+    /// neither gives a phone (`ph or None`).
+    pub fn stressed(self: *const Lexicon, a: std.mem.Allocator, word: []const u8) Error!?[]Phone {
+        var arena_state = std.heap.ArenaAllocator.init(self.a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const r = (try self.read(arena, word, .stressed, 0)) orelse
+            R{ .phones = try spellUpper(arena, word, true), .how = .unknown };
+        const phones = try convert(a, r.phones);
+        if (phones.len == 0) {
+            a.free(phones);
+            return null;
+        }
+        return phones;
+    }
+
+    /// `Reader.alts` (`english_g2p.py:116-135`): the stressed readings the engine may use, best first, and how the
+    /// reference reached the first. `src` is the out-of-vocabulary model, asked only where the reference's would run.
+    pub fn altsWith(self: *const Lexicon, a: std.mem.Allocator, word: []const u8, src: Source) Error!Alternatives {
         var arena_state = std.heap.ArenaAllocator.init(a);
         defer arena_state.deinit();
-        const r = try self.altsImpl(arena_state.allocator(), word, nbest);
+        const r = try self.altsImpl(arena_state.allocator(), word, src);
         const list = try a.alloc([]Phone, r.list.len);
         var done: usize = 0;
         errdefer {
@@ -902,8 +979,15 @@ pub const Lexicon = struct {
         return .{ .list = list, .how = r.how };
     }
 
-    /// `Reader.split_at`: the byte where a real compound the reader splits differently becomes two words, or null.
-    pub fn splitAt(self: *const Lexicon, word: []const u8, nbest: Nbest) Error!?usize {
+    /// `alts` on a recorded n-best.
+    pub fn alts(self: *const Lexicon, a: std.mem.Allocator, word: []const u8, nbest: Nbest) Error!Alternatives {
+        const recorded = Recorded{ .input = nbest };
+        return self.altsWith(a, word, .{ .ctx = @ptrCast(@constCast(&recorded)), .ask = Recorded.ask });
+    }
+
+    /// `Reader.split_at` (`english_g2p.py:102-114`): the byte where a real compound the reader splits differently
+    /// becomes two words, or null. `src` as in `altsWith`.
+    pub fn splitAtWith(self: *const Lexicon, word: []const u8, src: Source) Error!?usize {
         var arena_state = std.heap.ArenaAllocator.init(self.a);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -913,7 +997,7 @@ pub const Lexicon = struct {
         const plain_lower = try lower(a, word, false);
         if (!std.mem.eql(u8, w, plain_lower)) return null;
         if (self.extraPhones(w) != null) return null;
-        const alternatives = try self.compound(a, w, r.phones, nbest);
+        const alternatives = try self.compound(a, w, r.phones, src);
         if (alternatives.how != .split) return null;
         const lw = try loweredOf(a, w, false);
         var split_list: std.ArrayList(Split) = .empty;
@@ -924,6 +1008,22 @@ pub const Lexicon = struct {
         }
         return null;
     }
+
+    /// `splitAt` on a recorded n-best.
+    pub fn splitAt(self: *const Lexicon, word: []const u8, nbest: Nbest) Error!?usize {
+        const recorded = Recorded{ .input = nbest };
+        return self.splitAtWith(word, .{ .ctx = @ptrCast(@constCast(&recorded)), .ask = Recorded.ask });
+    }
+
+    /// A `Source` that answers every key with the same candidates.
+    const Recorded = struct {
+        input: Nbest,
+
+        fn ask(ctx: *anyopaque, _: std.mem.Allocator, _: []const u8) Error!Nbest {
+            const self: *const Recorded = @ptrCast(@alignCast(ctx));
+            return self.input;
+        }
+    };
 };
 
 // ── helpers ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1085,6 +1185,26 @@ test "tts_bluemagpie_v2 english: the reference's readings on the corpus" {
         try testing.expectEqualStrings(want_phone_text, got_phones);
         try testing.expectEqualStrings(want_how, @tagName(got.how));
 
+        const got_stressed = try lex.stressed(a, word);
+        defer if (got_stressed) |p| a.free(p);
+        const want_stressed = try fxm.Fixture.at(case, "stressed");
+        if (want_stressed == .null) {
+            try testing.expect(got_stressed == null);
+        } else {
+            const got_text = try phoneString(ar, got_stressed orelse return error.TestUnexpectedResult);
+            const want_text = try packedString(ar, try stringsOf(ar, want_stressed));
+            if (!std.mem.eql(u8, got_text, want_text))
+                std.debug.print("english stressed {s}: got [{s}], want [{s}]\n", .{ word, got_text, want_text });
+            try testing.expectEqualStrings(want_text, got_text);
+        }
+        const got_spelled = try lex.spelling(a, word);
+        defer a.free(got_spelled);
+        const got_spelled_text = try phoneString(ar, got_spelled);
+        const want_spelled_text = try packedString(ar, try stringsOf(ar, try fxm.Fixture.at(case, "spelled")));
+        if (!std.mem.eql(u8, got_spelled_text, want_spelled_text))
+            std.debug.print("english spelling {s}: got [{s}], want [{s}]\n", .{ word, got_spelled_text, want_spelled_text });
+        try testing.expectEqualStrings(want_spelled_text, got_spelled_text);
+
         const nbest = try nestOf(ar, try fxm.Fixture.at(case, "nbest"));
         var nbest_in: std.ArrayList([]const []const u8) = .empty;
         for (nbest) |cand| {
@@ -1117,9 +1237,122 @@ test "tts_bluemagpie_v2 english: the reference's readings on the corpus" {
         const got_split = try lex.splitAt(word, nbest_in.items);
         if (want_split != got_split) std.debug.print("english splitAt {s}: got {?}, want {?}\n", .{ word, got_split, want_split });
         try testing.expectEqual(want_split, got_split);
+
+        // Behind a `Source` the readings are the same, and the model is asked exactly where the reference's `Reader` asked its stub.
+        var ask = Ask{ .a = a, .answer = nbest_in.items };
+        defer ask.deinit();
+        const lazy = try lex.altsWith(a, word, .{ .ctx = &ask, .ask = Ask.ask });
+        var lazy_list: std.ArrayList([]const u8) = .empty;
+        for (lazy.list) |p| try lazy_list.append(ar, try phoneString(ar, p));
+        const lazy_text = try listString(ar, lazy_list.items);
+        const lazy_how = @tagName(lazy.how);
+        lazy.deinit(a);
+        const lazy_asked = try stringsOf(ar, try fxm.Fixture.at(case, "asked"));
+        if (!std.mem.eql(u8, lazy_text, want_alt_text) or !std.mem.eql(u8, lazy_how, want_alts_how) or lazy_asked.len != ask.asked.items.len)
+            std.debug.print("english altsWith {s}: got [{s}] {s} asked {d}, want [{s}] {s} asked {d}\n", .{ word, lazy_text, lazy_how, ask.asked.items.len, want_alt_text, want_alts_how, lazy_asked.len });
+        try testing.expectEqualStrings(want_alt_text, lazy_text);
+        try testing.expectEqualStrings(want_alts_how, lazy_how);
+        try expectKeys(ask.asked.items, lazy_asked);
+        ask.clear();
+        const lazy_split = try lex.splitAtWith(word, .{ .ctx = &ask, .ask = Ask.ask });
+        if (want_split != lazy_split) std.debug.print("english splitAtWith {s}: got {?}, want {?}\n", .{ word, lazy_split, want_split });
+        try testing.expectEqual(want_split, lazy_split);
+        const split_asked = try stringsOf(ar, try fxm.Fixture.at(case, "split_asked"));
+        if (split_asked.len != ask.asked.items.len)
+            std.debug.print("english splitAtWith {s}: asked {d}, the reference {d}\n", .{ word, ask.asked.items.len, split_asked.len });
+        try expectKeys(ask.asked.items, split_asked);
         checked += 1;
     }
     try testing.expect(checked >= 300);
+}
+
+test "tts_bluemagpie_v2 english: the model is asked only where the reference's would run" {
+    const a = testing.allocator;
+    // Four sections in memory, in the file's layout: `cat` and `dog` in the dictionary, `xx` in `extra.dict`, `twn` in
+    // the n-best table, and nothing voted or counted.
+    const S = struct {
+        const Entry = struct { word: []const u8, lists: []const []const []const u8 };
+
+        fn build(out: []u8, entries: []const Entry, kind: Format) []const u8 {
+            var off = 4 + 4 * entries.len;
+            for (entries, 0..) |e, i| {
+                std.mem.writeInt(u32, out[4 + 4 * i ..][0..4], @intCast(off), .little);
+                out[off] = @intCast(e.word.len);
+                off += 1;
+                @memcpy(out[off..][0..e.word.len], e.word);
+                off += e.word.len;
+                const lists = if (kind == .phones) e.lists[0..1] else e.lists;
+                out[off] = @intCast(lists.len);
+                off += 1;
+                for (lists) |l| {
+                    if (kind == .alts) {
+                        out[off] = @intCast(l.len);
+                        off += 1;
+                    }
+                    for (l, 0..) |s, k| out[off + k] = symbolCode(s).?;
+                    off += l.len;
+                }
+            }
+            std.mem.writeInt(u32, out[0..4], @intCast(entries.len), .little);
+            return out[0..off];
+        }
+    };
+    var buf: [4][256]u8 = undefined;
+    var no_file = [_]u8{};
+    const empty = S.build(&buf[3], &.{}, .phones);
+    const lex = Lexicon{
+        .a = a,
+        .file = &no_file,
+        .cmudict = S.build(&buf[0], &.{ .{ .word = "cat", .lists = &.{&.{ "K", "AE", "T" }} }, .{ .word = "dog", .lists = &.{&.{ "D", "AO", "G" }} } }, .phones),
+        .extra = S.build(&buf[1], &.{.{ .word = "xx", .lists = &.{&.{"Z"}} }}, .phones),
+        .nbest = S.build(&buf[2], &.{.{ .word = "twn", .lists = &.{ &.{"T"}, &.{"UW"} } }}, .alts),
+        .voted = empty,
+        .common = empty,
+    };
+    var ask = Ask{ .a = a, .answer = &.{&.{ "Z", "IY" }} };
+    defer ask.deinit();
+    const src = Source{ .ctx = &ask, .ask = Ask.ask };
+    for ([_][]const u8{ "cat", "twn", "xx", "catdog", "zzzz" }) |word| {
+        const alternatives = try lex.altsWith(a, word, src);
+        alternatives.deinit(a);
+    }
+    // A dictionary word, a tabled word and a name in `extra.dict` never reach the model; a compound and an unseen word do.
+    try testing.expectEqual(@as(usize, 2), ask.asked.items.len);
+    try testing.expectEqualStrings("catdog", ask.asked.items[0]);
+    try testing.expectEqualStrings("zzzz", ask.asked.items[1]);
+    try testing.expect((try lex.splitAtWith("cat", src)) == null);
+    try testing.expectEqual(@as(usize, 2), ask.asked.items.len);
+    _ = try lex.splitAtWith("catdog", src);
+    try testing.expectEqual(@as(usize, 3), ask.asked.items.len);
+    try testing.expectEqualStrings("catdog", ask.asked.items[2]);
+}
+
+/// A `Source` that notes every key it is asked for and answers each with the same candidates.
+const Ask = struct {
+    a: std.mem.Allocator,
+    answer: Nbest = &.{},
+    asked: std.ArrayList([]const u8) = .empty,
+
+    fn ask(ctx: *anyopaque, _: std.mem.Allocator, key: []const u8) Error!Nbest {
+        const self: *Ask = @ptrCast(@alignCast(ctx));
+        try self.asked.append(self.a, try self.a.dupe(u8, key));
+        return self.answer;
+    }
+
+    fn clear(self: *Ask) void {
+        for (self.asked.items) |key| self.a.free(key);
+        self.asked.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Ask) void {
+        self.clear();
+        self.asked.deinit(self.a);
+    }
+};
+
+fn expectKeys(got: []const []const u8, want: []const []const u8) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (got, want) |g, w| try testing.expectEqualStrings(w, g);
 }
 
 test "tts_bluemagpie_v2 english: a truncated, unsorted or inconsistent table is refused by name" {
