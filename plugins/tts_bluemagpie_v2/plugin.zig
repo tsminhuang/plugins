@@ -896,7 +896,7 @@ test "tts_bluemagpie_v2 plugin: the render stack points into the engine, never i
     const dir = fs.packDir();
     // The stack allocates on a stream (`Engine.init`), as the host gives one on every load.
     const gpu = kit.mlx.mlx_default_gpu_stream_new();
-    var ctx = abi.LoadCtx{ .model_dir = abi.Str.of(root), .dir = &dir, .stream = .{ .ctx = gpu } };
+    var ctx = abi.LoadCtx{ .model_dir = abi.Str.of(root), .dir = &dir, .stream = .{ .ctx = gpu.ctx } };
     kit.mlx.installErrorHandler();
     const e = try loadPack(a, &ctx);
     defer unload(e);
