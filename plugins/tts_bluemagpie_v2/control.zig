@@ -841,6 +841,7 @@ pub fn syllabify(a: std.mem.Allocator, phones: []const []const u8, vowels: []con
         var j = i;
         while (j < n and !std.mem.eql(u8, phones[j], SIL)) j += 1;
         var nuc: std.ArrayList(usize) = .empty;
+        defer nuc.deinit(a);
         for (i..j) |k| {
             if (contains(vowels, phones[k])) try nuc.append(a, k);
         }

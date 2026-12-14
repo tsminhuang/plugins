@@ -1,0 +1,1057 @@
+//! The front end of one request, on the device only where the number head and the letter-to-phone n-best need it:
+//! the reference's `_layout` (`renderer-v5/engine.py:947-1006`), `_prepare`'s front-end half (`:663-761`), the three
+//! dispatch paths (`:678-685`: the `[台語]` phone front end, a Mandarin sentence with Tâi-lô stretches, the ordinary
+//! Mandarin + English code-switch front end), `synth`'s tag and place handling (`:1022-1030`) and the anchor voice's
+//! speaker encoder (`:444-448`).
+//!
+//! Every step is a call into a module ported on its own — `control.zig` (markup), `frontend_plan.zig` (layout, the
+//! number rules, unit assembly), `pkuseg.zig`, `mandarin.zig`, `english.zig`, `taiwanese.zig`, `g2p_zh.zig`,
+//! `heads.zig`, `tokens.zig` — and the composition is the reference's own order. The result is the `Chunk` list
+//! `engine.zig` renders: prompt ids, the token binding, the units, the markup and the time line.
+//!
+//! Two heads are consulted only when the reference consults them: the number-reading head on a sentence with an
+//! integer of two or more digits (`reading/num_reader.py:70-127`), and the G2P n-best only when the English tables
+//! hold nothing for a word (`renderer-v6/english_g2p.py:69-71`, decided in `english.zig` and asked through
+//! `english.Source`). Both run in a `Graph` scope of their own that ends before the chunk is built.
+//!
+//! Offsets: `control` counts code points (as Python does); the engine's `Chunk` and `Unit` carry byte offsets into
+//! the chunk's UTF-8 text, because `engine_plan.punctBetween` and the pack's bounds are byte-wise. The words the
+//! front end answers are kept in code points (they index both the chunk text and the language model's text, whose
+//! code-point counts are equal) and are converted once, at the end.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const mlx = kit.mlx;
+
+const ops = @import("ops.zig");
+const plan = @import("engine_plan.zig");
+const fplan = @import("frontend_plan.zig");
+const control = @import("control.zig");
+const request = @import("request.zig");
+const tokens = @import("tokens.zig");
+const tokens_plan = @import("tokens_plan.zig");
+const barbet_plan = @import("barbet_plan.zig");
+const pkuseg = @import("pkuseg.zig");
+const mandarin = @import("mandarin.zig");
+const english = @import("english.zig");
+const taiwanese = @import("taiwanese.zig");
+const g2p_zh = @import("g2p_zh.zig");
+const heads = @import("heads.zig");
+const barbet = @import("barbet.zig");
+const voice = @import("voice.zig");
+const campplus = @import("campplus.zig");
+const engine = @import("engine.zig");
+
+const Allocator = std.mem.Allocator;
+/// `mandarin.Phones` and `mandarin.Prons` (both private there): one pronunciation's phones, and a word's list.
+const Phones = []const []const u8;
+const Prons = []const Phones;
+const Graph = ops.Graph;
+const Weights = ops.Weights;
+
+pub const Error = error{
+    OutOfMemory,
+    MlxError,
+    BadUtf8,
+    BadShape,
+    MissingTensor,
+    /// The markup, or a forced reading, is outside what the reference reads (`control.Diag` says why).
+    Refused,
+    /// The front end cannot read this text (the reference's `Unsupported` / serve-path `ValueError`).
+    Unsupported,
+    /// A `[台語]` text whose pack has no Tâi-lô rows: the reference's unit path (`engine.py:1031-1037`) is not
+    /// ported, and no fallback is taken.
+    NoTaiwaneseRows,
+    /// A `[台語]` sentence the pack's translation table does not hold (`Engine.tw_text` would ask `ZH2TW_URL`).
+    NoTranslation,
+    /// The front end's answer does not fit the prompt (`engine.py:688-696`'s assertions).
+    BadTokens,
+    /// A phone outside both vocabularies (`engine.py:718`'s `sequence` would raise).
+    UnknownUnit,
+};
+
+/// What a request runs on: the loaded tables and weights, then the switches the pack states.
+pub const Deps = struct {
+    tok: *const kit.tokenizer.Tokenizer,
+    segmenter: *const pkuseg.Segmenter,
+    mandarin: *const mandarin.Frontend,
+    english: ?*const english.Lexicon = null,
+    taiwanese: ?*const taiwanese.Frontend = null,
+    g2p: ?*const g2p_zh.Table = null,
+    heads: ?*const Weights = null,
+    barbet: ?*const barbet.Barbet = null,
+    renderer: *const plan.Vocab,
+    timing: *const plan.Vocab,
+    vowels: []const []const u8,
+    /// `self.english`: the checkpoint has the English rows (`engine.py:189`).
+    english_trained: bool,
+    /// `self.split_words`: the G2P reader is loaded (`engine.py:229,239`).
+    split_words: bool,
+    /// Both vocabularies carry `nan_u321` (`engine.py:218`).
+    tl_ok: bool,
+    /// The pack carries the number head (`engine.py:419-424`).
+    number_head: bool,
+    /// The pack carries the letter-to-phone model.
+    g2p_head: bool,
+};
+
+pub const Result = struct {
+    arena: std.heap.ArenaAllocator,
+    chunks: []const plan.Chunk,
+    /// The description the prompts use: a `[台語]` description's accent words rewritten to the training wording.
+    description: ?[]const u8,
+    /// The place a `[台語]` description names (`engine.py:1023`).
+    place: ?[]const u8,
+
+    pub fn deinit(self: *Result) void {
+        self.arena.deinit();
+    }
+};
+
+// ── the request ──
+
+/// One request's text to the engine's chunks (`engine.py:947-1006`, `_prepare`'s first half).
+pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
+    var arena = std.heap.ArenaAllocator.init(g.a);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    var text = body.text;
+    var tag: ?[]const u8 = null;
+    if (fplan.tagEnd(text)) |end| {
+        if (!deps.tl_ok) {
+            kit.log.err("[tts_bluemagpie_v2] frontend: '[台語]' needs the Tâi-lô rows; this pack has none (engine.py:1031-1037 is not ported)", .{});
+            return error.NoTaiwaneseRows;
+        }
+        const tw = deps.taiwanese orelse {
+            kit.log.err("[tts_bluemagpie_v2] frontend: the pack has no Taiwanese tables", .{});
+            return error.NoTaiwaneseRows;
+        };
+        tag = fplan.NAN_TAG;
+        text = tw.translate(aa, text[end..]) catch |err| switch (err) {
+            error.NoTranslation => {
+                kit.log.err("[tts_bluemagpie_v2] frontend: a sentence of the [台語] text has no translation in the pack (Engine.tw_text would ask ZH2TW_URL)", .{});
+                return error.NoTranslation;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadUtf8 => return error.BadUtf8,
+            else => {
+                kit.log.err("[tts_bluemagpie_v2] frontend: the Taiwanese translation table: {s}", .{@errorName(err)});
+                return error.Unsupported;
+            },
+        };
+    } else if (fplan.tlMark(text) and !deps.tl_ok) {
+        kit.log.err("[tts_bluemagpie_v2] frontend: Tâi-lô stretches need the Tâi-lô rows; this pack has none", .{});
+        return error.NoTaiwaneseRows;
+    }
+
+    // ── the markup (`engine.py:950-954`) ──
+    var diag: control.Diag = .{};
+    defer diag.deinit(aa);
+    var num = NumberHook{ .g = g, .deps = deps };
+    var split = SplitHook{ .deps = deps };
+    const pre: ?control.Hook = if (deps.number_head and deps.heads != null and deps.barbet != null)
+        .{ .ctx = &num, .apply = NumberHook.apply }
+    else
+        null;
+    const rewrite: ?control.Hook = if (deps.split_words and deps.english != null and deps.g2p_head)
+        .{ .ctx = &split, .apply = SplitHook.apply }
+    else
+        null;
+    var parsed = control.parse(aa, text, .{ .latin = deps.english_trained, .pre = pre, .rewrite = rewrite, .diag = &diag }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadUtf8 => return error.BadUtf8,
+        else => {
+            kit.log.err("[tts_bluemagpie_v2] frontend: markup: {s}", .{diag.message});
+            return error.Refused;
+        },
+    };
+    defer parsed.deinit();
+
+    var lay = fplan.layout(aa, parsed.text, parsed.spans, parsed.pauses, parsed.anchors, body.max_chars, body.duration) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadUtf8 => return error.BadUtf8,
+        else => {
+            kit.log.err("[tts_bluemagpie_v2] frontend: the layout: {s}", .{@errorName(err)});
+            return error.Unsupported;
+        },
+    };
+    defer lay.deinit();
+
+    const chunks = try aa.alloc(plan.Chunk, lay.chunks.len);
+    var description = body.description;
+    var place: ?[]const u8 = null;
+    for (lay.chunks, 0..) |c, k| {
+        chunks[k] = try prepareChunk(g, aa, deps, c, tag, body.description, &description, &place);
+    }
+    return .{ .arena = arena, .chunks = chunks, .description = description, .place = place };
+}
+
+// ── one chunk's front-end pass (`engine.py:663-761`) ──
+
+fn prepareChunk(
+    g: *Graph,
+    aa: Allocator,
+    deps: Deps,
+    c: fplan.Chunk,
+    tag: ?[]const u8,
+    description: ?[]const u8,
+    description_out: *?[]const u8,
+    place_out: *?[]const u8,
+) Error!plan.Chunk {
+    const text = c.text;
+    var offs = fplan.Offsets.build(aa, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadUtf8,
+    };
+    defer offs.deinit();
+
+    var overrides: std.ArrayList(mandarin.Override) = .empty;
+    var tl_spans: std.ArrayList(taiwanese.Span) = .empty;
+    var keep: std.ArrayList(control.Range) = .empty;
+    for (c.spans) |sp| {
+        if (sp.pron) |syl| try overrides.append(aa, .{ .span = .{ sp.a, sp.b }, .syllables = syl });
+        if (sp.tl) |tl| {
+            try tl_spans.append(aa, .{ .a = sp.a, .b = sp.b, .tl = tl });
+            try keep.append(aa, .{ .a = offs.cpAt(sp.a) orelse offs.count(), .b = offs.cpAt(sp.b) orelse offs.count() });
+        }
+    }
+
+    var words: []fplan.Word = &.{};
+    var lm_text: []const u8 = text;
+    var tsh: usize = 0;
+    // The transcript prompt's ids and the words' tokens against them (`frontend.py:157-164`).
+    var plain_ids: []const u32 = &.{};
+    var word_tokens: []u32 = &.{};
+    var prefix_token: u32 = 0;
+
+    if (tag != null) {
+        // The phone path (`engine.py:561-587`): Tâi-Lô syllables from the Taiwanese front end.
+        const tw = deps.taiwanese.?;
+        var boundary: std.ArrayList(taiwanese.Word) = .empty;
+        {
+            // Word boundaries come from the Mandarin front end (`engine.py:569-572`); a failure lets the Taiwanese
+            // front end decide alone.
+            const fe = runMandarin(g, aa, deps, text, &.{}) catch null;
+            defer if (fe) |f| {
+                var owned = f;
+                owned.deinit();
+            };
+            if (fe) |f| for (f.units) |u| {
+                try boundary.append(aa, .{
+                    .a = offs.cpAt(u.span[0]) orelse continue,
+                    .b = offs.cpAt(u.span[1]) orelse continue,
+                });
+            };
+        }
+        var tw_res = tw.run(aa, text, tl_spans.items, boundary.items, description) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoReading => {
+                kit.log.err("[tts_bluemagpie_v2] frontend: no Taiwanese reading for {s}", .{text[0..@min(text.len, 60)]});
+                return error.Unsupported;
+            },
+            else => {
+                kit.log.err("[tts_bluemagpie_v2] frontend: the Taiwanese front end: {s}", .{@errorName(err)});
+                return error.Unsupported;
+            },
+        };
+        defer tw_res.deinit();
+        place_out.* = tw_res.place;
+        if (tw_res.place != null) description_out.* = tw_res.description;
+
+        const bytes = barbet_plan.renderPrompt(aa, null, text) catch return error.Unsupported;
+        defer aa.free(bytes);
+        const enc = tokens.encode(aa, deps.tok, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidUtf8 => return error.BadUtf8,
+            else => {
+                kit.log.err("[tts_bluemagpie_v2] frontend: the prompt does not tokenize ({s})", .{@errorName(err)});
+                return error.Unsupported;
+            },
+        };
+        defer {
+            aa.free(enc.ids);
+            aa.free(enc.offsets);
+        }
+        const lm_off = tokens_plan.lmOffset(bytes, text) catch {
+            kit.log.err("[tts_bluemagpie_v2] frontend: the prompt does not hold the text exactly once", .{});
+            return error.BadTokens;
+        };
+        var list: std.ArrayList(fplan.Word) = .empty;
+        for (tw_res.groups, tw_res.rows, 0..) |grp, rows, gi| {
+            _ = gi;
+            const a_cp = offs.cpAt(grp.a) orelse return error.BadTokens;
+            const b_cp = offs.cpAt(grp.b) orelse return error.BadTokens;
+            if (b_cp - a_cp == grp.syl.len) {
+                for (rows, 0..) |per, j| {
+                    var syms: std.ArrayList([]const u8) = .empty;
+                    for (per) |row| try syms.append(aa, try rowName(aa, row));
+                    try list.append(aa, .{
+                        .span = .{ a_cp + j, a_cp + j + 1 },
+                        .phones = try syms.toOwnedSlice(aa),
+                        .lang = "nan",
+                        .token = tokenAt(enc, lm_off, a_cp + j) orelse {
+                            kit.log.err("[tts_bluemagpie_v2] frontend: no prompt token covers character {d}", .{a_cp + j});
+                            return error.BadTokens;
+                        },
+                    });
+                }
+            } else {
+                var syms: std.ArrayList([]const u8) = .empty;
+                for (rows) |per| for (per) |row| try syms.append(aa, try rowName(aa, row));
+                try list.append(aa, .{
+                    .span = .{ a_cp, b_cp },
+                    .phones = try syms.toOwnedSlice(aa),
+                    .lang = "nan",
+                    .token = tokenAt(enc, lm_off, a_cp) orelse return error.BadTokens,
+                });
+            }
+        }
+        if (list.items.len == 0) return error.Unsupported;
+        words = try list.toOwnedSlice(aa);
+        plain_ids = enc.ids;
+        word_tokens = try aa.alloc(u32, words.len);
+        for (words, 0..) |w, i| word_tokens[i] = w.token;
+        prefix_token = (tokens_plan.bind(aa, .{ .ids = enc.ids, .offsets = enc.offsets }, lm_off, &.{}) catch return error.BadTokens).prefix_token;
+    } else {
+        // ── the ordinary front end, or its Tâi-Lô splice (`engine.py:678-685`) ──
+        var base: mandarin.Result = undefined;
+        if (tl_spans.items.len != 0) {
+            base = try spliceFrontEnd(g, aa, deps, text, offs, keep.items, tl_spans.items, overrides.items);
+        } else {
+            const zh = control.zhText(aa, text, keep.items) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadUtf8,
+            };
+            base = try runMandarin(g, aa, deps, zh, overrides.items);
+        }
+        defer base.deinit();
+        lm_text = base.lm_text;
+
+        // The words as the front end answered them, their spans in code points of the text it was given.
+        var list: std.ArrayList(fplan.Word) = .empty;
+        var spans: std.ArrayList(tokens_plan.Span) = .empty;
+        for (base.units) |u| {
+            const a = offs.cpAt(u.span[0]) orelse return error.BadTokens;
+            const b = offs.cpAt(u.span[1]) orelse return error.BadTokens;
+            var syms: std.ArrayList([]const u8) = .empty;
+            for (u.phones) |p| try syms.append(aa, p);
+            try list.append(aa, .{ .span = .{ a, b }, .phones = try syms.toOwnedSlice(aa), .lang = u.lang, .token = 0 });
+            try spans.append(aa, .{ .start = a, .end = b });
+        }
+        var bound = bindWords(aa, deps, lm_text, spans.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                kit.log.err("[tts_bluemagpie_v2] frontend: the prompt does not bind the front end's words ({s})", .{@errorName(err)});
+                return error.BadTokens;
+            },
+        };
+        defer bound.deinit(aa);
+        plain_ids = try aa.dupe(u32, bound.ids);
+        word_tokens = try aa.dupe(u32, bound.binding.tokens);
+        prefix_token = bound.binding.prefix_token;
+        for (list.items, word_tokens) |*w, t| w.token = t;
+
+        if (tl_spans.items.len != 0) {
+            var spliced = try splice(g, aa, deps, text, offs, list.items, tl_spans.items);
+            defer spliced.deinit();
+            words = spliced.words;
+            // The splice keeps the front end's words outside the stretches; their tokens were bound above.
+            for (words) |*w| {
+                if (w.token == 0 and w.span[0] < w.span[1]) w.token = tokenOfWords(list.items, w.span[0]);
+            }
+        } else words = try list.toOwnedSlice(aa);
+    }
+
+    // ── the prompt (`engine.py:687-699`) ──
+    var tagged: []const u8 = lm_text;
+    if (tag) |t| {
+        tagged = try std.mem.concat(aa, u8, &.{ t, lm_text });
+        const it = tokens.prompt(aa, deps.tok, null, tagged) catch return error.Unsupported;
+        defer aa.free(it.ids);
+        defer aa.free(it.offsets);
+        if (it.ids.len < plain_ids.len) return error.BadTokens;
+        tsh = it.ids.len - plain_ids.len;
+        // `assert it[first + tsh:] == iu[first:]` (`engine.py:691-692`): the tag only shifts the tokens.
+        const first = firstToken(word_tokens);
+        if (!std.mem.eql(u32, it.ids[first + tsh ..], plain_ids[first..])) {
+            kit.log.err("[tts_bluemagpie_v2] frontend: the [台語] tag changes the tokens of the text", .{});
+            return error.BadTokens;
+        }
+    }
+    var prompt_ids: []const u32 = undefined;
+    var shift: u32 = 0;
+    if (description) |desc| {
+        const enc = tokens.prompt(aa, deps.tok, desc, tagged) catch return error.Unsupported;
+        prompt_ids = enc.ids;
+        aa.free(enc.offsets);
+        const base_len = plain_ids.len + tsh;
+        if (enc.ids.len < base_len) return error.BadTokens;
+        shift = @intCast(enc.ids.len - base_len);
+    } else if (tag != null) {
+        const enc = tokens.prompt(aa, deps.tok, null, tagged) catch return error.Unsupported;
+        prompt_ids = enc.ids;
+        aa.free(enc.offsets);
+    } else prompt_ids = plain_ids;
+    const shift_tok: u32 = shift + @as(u32, @intCast(tsh));
+
+    // ── units (`engine.py:702-718`) ──
+    var assembly = fplan.assemble(aa, text, words, deps.vowels, deps.renderer, deps.timing) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownUnit => {
+            kit.log.err("[tts_bluemagpie_v2] frontend: a phone of the chunk is in neither vocabulary", .{});
+            return error.UnknownUnit;
+        },
+        else => {
+            kit.log.err("[tts_bluemagpie_v2] frontend: the unit stream: {s}", .{@errorName(err)});
+            return error.BadTokens;
+        },
+    };
+    defer assembly.deinit();
+    for (assembly.units) |*u| u.token += shift_tok;
+
+    // ── the markup in the engine's byte offsets (`engine.py:744-751`) ──
+    var spans_out: std.ArrayList(plan.Span) = .empty;
+    for (c.spans) |sp| {
+        if (sp.dur == null and sp.rate == null and sp.emph == 0) continue;
+        try spans_out.append(aa, .{
+            .a = @intCast(sp.a),
+            .b = @intCast(sp.b),
+            .dur = if (sp.dur) |d| @floatCast(d) else null,
+            .rate = if (sp.rate) |r| @floatCast(r) else null,
+            .emph = sp.emph,
+        });
+    }
+    var pauses_out: std.ArrayList(plan.Pause) = .empty;
+    for (c.pauses) |q| try pauses_out.append(aa, .{ .pos = @intCast(q.pos), .seconds = q.seconds });
+
+    return .{
+        .text = text,
+        .prompt_ids = prompt_ids,
+        .shift = shift,
+        .prefix_token = prefix_token + shift,
+        .units = assembly.units,
+        .spans = try spans_out.toOwnedSlice(aa),
+        .pauses = try pauses_out.toOwnedSlice(aa),
+        .lead = c.lead,
+        .start = c.start,
+        .first = c.first,
+    };
+}
+
+fn rowName(aa: Allocator, row: u16) ![]const u8 {
+    var buf: [8]u8 = undefined;
+    return aa.dupe(u8, taiwanese.rowId(row, &buf));
+}
+
+fn firstToken(tokens_of_words: []const u32) usize {
+    var first: u32 = std.math.maxInt(u32);
+    for (tokens_of_words) |t| first = @min(first, t);
+    return first;
+}
+
+fn tokenOfWords(words: []const fplan.Word, cp: usize) u32 {
+    for (words) |w| if (w.span[0] <= cp and cp < w.span[1]) return w.token;
+    return words[0].token;
+}
+
+fn tokenAt(enc: tokens.Encoded, lm_offset: usize, cp: usize) ?u32 {
+    const pos = lm_offset + cp;
+    var found: ?u32 = null;
+    for (enc.offsets, 0..) |o, i| if (o.start <= pos and pos < o.end) {
+        found = @intCast(i);
+    };
+    return found;
+}
+
+const Bound = struct {
+    ids: []u32,
+    binding: tokens_plan.Binding,
+
+    fn deinit(self: *Bound, a: Allocator) void {
+        a.free(self.ids);
+        self.binding.deinit(a);
+    }
+};
+
+fn bindWords(aa: Allocator, deps: Deps, lm_text: []const u8, spans: []const tokens_plan.Span) !Bound {
+    const bytes = barbet_plan.renderPrompt(aa, null, lm_text) catch return error.Unsupported;
+    defer aa.free(bytes);
+    const enc = tokens.encode(aa, deps.tok, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Unsupported,
+    };
+    defer aa.free(enc.offsets);
+    const lm = tokens_plan.lmOffset(bytes, lm_text) catch return error.BadTokens;
+    const binding = tokens_plan.bind(aa, .{ .ids = enc.ids, .offsets = enc.offsets }, lm, spans) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return err,
+    };
+    return .{ .ids = enc.ids, .binding = binding };
+}
+
+// ── the Mandarin front end's ports ──
+
+const PortCtx = struct {
+    segmenter: *const pkuseg.Segmenter,
+    english: ?*const english.Lexicon,
+};
+
+pub const Mandarin = struct {
+    frontend: mandarin.Frontend,
+    ctx: *const PortCtx,
+
+    pub fn deinit(self: *Mandarin, a: Allocator) void {
+        self.frontend.deinit();
+        a.destroy(@constCast(self.ctx));
+    }
+};
+
+/// The Mandarin front end's load, with its English and segmenter ports installed: the ports live here, beside the
+/// callbacks, and the caller keeps `segmenter` and `lexicon` at stable addresses for the front end's lifetime.
+pub fn loadMandarin(a: Allocator, dir: []const u8, segmenter: *const pkuseg.Segmenter, lexicon: ?*const english.Lexicon, simplify: mandarin.Simplify, diag: ?*mandarin.Diag) mandarin.Error!Mandarin {
+    const ctx = try a.create(PortCtx);
+    ctx.* = .{ .segmenter = segmenter, .english = lexicon };
+    errdefer a.destroy(ctx);
+    const fe = try mandarin.load(a, dir, .{
+        .simplify = simplify,
+        .english = .{ .port = .{ .ctx = ctx, .phones = englishPhones, .spell = englishSpell } },
+    }, diag);
+    return .{ .frontend = fe, .ctx = ctx };
+}
+
+/// `english.Lexicon.phones` for the front end (`frontend_cs.py:29-37`), in the ARPAbet spelling `mandarin.zig`
+/// prefixes with `en_` (`english.zig:1072-1090`).
+fn englishPhones(ctx: ?*anyopaque, a: Allocator, word: []const u8) mandarin.Error!?mandarin.Pron {
+    const c: *PortCtx = @ptrCast(@alignCast(ctx.?));
+    const lex = c.english orelse return null;
+    const r = lex.lookup(a, word) catch return error.OutOfMemory;
+    defer r.deinit(a);
+    if (r.how == .unknown or r.phones.len == 0) return null;
+    const phones = a.alloc([]const u8, r.phones.len) catch return error.OutOfMemory;
+    for (r.phones, phones) |p, *dst| dst.* = a.dupe(u8, english.base[p.code]) catch return error.OutOfMemory;
+    return .{ .phones = phones, .how = @tagName(r.how) };
+}
+
+/// `Lexicon.spell` for a word the lexicon cannot read (`frontend_cs.py:31-33`, `spell_unknown=True`).
+fn englishSpell(ctx: ?*anyopaque, a: Allocator, word: []const u8) mandarin.Error![]const []const u8 {
+    const c: *PortCtx = @ptrCast(@alignCast(ctx.?));
+    const lex = c.english orelse return &.{};
+    const phones = lex.spelling(a, word) catch return error.OutOfMemory;
+    defer a.free(phones);
+    const out = a.alloc([]const u8, phones.len) catch return error.OutOfMemory;
+    for (phones, out) |p, *dst| dst.* = a.dupe(u8, english.base[p.code]) catch return error.OutOfMemory;
+    return out;
+}
+
+/// `frontend.py:127-136`'s `self.words(segment, offset)`: the caller's segmenter over one stretch, as tokens with
+/// the byte span each covers in it (`mfa_frontend.prepare`'s `ordinary`).
+fn portTokens(ctx: ?*anyopaque, a: Allocator, stretch: []const u8) mandarin.Error![]const mandarin.Token {
+    const c: *PortCtx = @ptrCast(@alignCast(ctx.?));
+    var units: std.ArrayList(pkuseg.Unit) = .empty;
+    defer units.deinit(a);
+    var skipped: std.ArrayList([]const u8) = .empty;
+    defer skipped.deinit(a);
+    c.segmenter.units(a, stretch, &units, &skipped) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidUtf8 => return error.BadUtf8,
+        else => {
+            kit.log.err("[tts_bluemagpie_v2] frontend: the segmenter: {s}", .{@errorName(err)});
+            return error.Refused;
+        },
+    };
+    const out = a.alloc(mandarin.Token, units.items.len) catch return error.OutOfMemory;
+    for (units.items, out) |u, *t| t.* = .{ .text = u.text, .span = .{ u.begin, u.end } };
+    return out;
+}
+
+/// `MandarinFrontend.generated` (`mfa_frontend.py:179-190`) through the pack's G2P tables.
+fn g2pWords(ctx: *anyopaque, arena: Allocator, msg: Allocator, word: []const u8, diag: *mandarin.Diag) mandarin.Error!Prons {
+    const t: *const g2p_zh.Table = @ptrCast(@alignCast(ctx));
+    var list: std.ArrayList(g2p_zh.Pron) = .empty;
+    defer list.deinit(arena);
+    g2p_zh.word(t, arena, word, &list) catch |err| {
+        diag.code = .cannot_read_pronunciation;
+        diag.message = std.fmt.allocPrint(msg, "cannot read the word {s} ({s})", .{ word, @errorName(err) }) catch &.{};
+        return error.Refused;
+    };
+    const out = arena.alloc(Phones, list.items.len) catch return error.OutOfMemory;
+    for (list.items, out) |p, *dst| dst.* = p.phones;
+    return out;
+}
+
+/// `frontend.py:90-96`'s `rewriter`: the accented tone-1 syllable `numberedToAccented` builds, read as phones.
+/// `g2p_zh` writes the tone on the nucleus itself; the caller strips every tone mark (`stripPhone`).
+fn g2pRewrite(ctx: *anyopaque, arena: Allocator, msg: Allocator, accented: []const u8, diag: *mandarin.Diag) mandarin.Error!?Prons {
+    const t: *const g2p_zh.Table = @ptrCast(@alignCast(ctx));
+    const toneless = deaccent(arena, accented) catch |err| {
+        diag.code = .cannot_read_pronunciation;
+        diag.message = std.fmt.allocPrint(msg, "cannot read the pronunciation {s} ({s})", .{ accented, @errorName(err) }) catch &.{};
+        return error.Refused;
+    };
+    var phones: std.ArrayList([]const u8) = .empty;
+    defer phones.deinit(arena);
+    g2p_zh.syllable(t, arena, toneless, 1, &phones) catch |err| {
+        diag.code = .cannot_read_pronunciation;
+        diag.message = std.fmt.allocPrint(msg, "cannot read the pronunciation {s} ({s})", .{ accented, @errorName(err) }) catch &.{};
+        return error.Refused;
+    };
+    const out = arena.alloc(Phones, 1) catch return error.OutOfMemory;
+    out[0] = arena.dupe([]const u8, phones.items) catch return error.OutOfMemory;
+    return out;
+}
+
+const accent_base = [_][2][]const u8{
+    .{ "ā", "a" },
+    .{ "á", "a" },
+    .{ "ǎ", "a" },
+    .{ "à", "a" },
+    .{ "ē", "e" },
+    .{ "é", "e" },
+    .{ "ě", "e" },
+    .{ "è", "e" },
+    .{ "ī", "i" },
+    .{ "í", "i" },
+    .{ "ǐ", "i" },
+    .{ "ì", "i" },
+    .{ "ō", "o" },
+    .{ "ó", "o" },
+    .{ "ǒ", "o" },
+    .{ "ò", "o" },
+    .{ "ū", "u" },
+    .{ "ú", "u" },
+    .{ "ǔ", "u" },
+    .{ "ù", "u" },
+    .{ "ǖ", "ü" },
+    .{ "ǘ", "ü" },
+    .{ "ǚ", "ü" },
+    .{ "ǜ", "ü" },
+};
+
+fn deaccent(a: Allocator, s: []const u8) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < s.len) {
+        var hit: ?[]const u8 = null;
+        for (accent_base) |pair| {
+            if (std.mem.startsWith(u8, s[i..], pair[0])) {
+                hit = pair[1];
+                i += pair[0].len;
+                break;
+            }
+        }
+        if (hit) |b| {
+            try out.appendSlice(a, b);
+            continue;
+        }
+        try out.append(a, s[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn runMandarin(g: *Graph, aa: Allocator, deps: Deps, text: []const u8, overrides: []const mandarin.Override) Error!mandarin.Result {
+    _ = g;
+    var ctx = PortCtx{ .segmenter = deps.segmenter, .english = deps.english };
+    const req = mandarin.Request{
+        .text = text,
+        .segment = .{ .port = .{ .ctx = &ctx, .tokens = portTokens } },
+        .g2p = if (deps.g2p) |t|
+            .{ .port = .{ .ctx = @ptrCast(@constCast(t)), .words = g2pWords, .rewrite = g2pRewrite } }
+        else
+            .{ .record = .{} },
+        .overrides = overrides,
+    };
+    var diag: mandarin.Diag = .{};
+    defer diag.deinit(aa);
+    return mandarin.call(deps.mandarin, aa, req, &diag) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadUtf8 => error.BadUtf8,
+        else => {
+            kit.log.err("[tts_bluemagpie_v2] frontend: {s} ({s})", .{ diag.message, @errorName(err) });
+            return error.Unsupported;
+        },
+    };
+}
+
+// ── the Tâi-lô splice (`engine.py:609-640`) ──
+
+fn spliceFrontEnd(
+    g: *Graph,
+    aa: Allocator,
+    deps: Deps,
+    text: []const u8,
+    offs: fplan.Offsets,
+    keep: []const control.Range,
+    tls: []const taiwanese.Span,
+    overrides: []const mandarin.Override,
+) Error!mandarin.Result {
+    const zh = control.zhText(aa, text, keep) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadUtf8,
+    };
+    return runMandarin(g, aa, deps, zh, overrides) catch |first| {
+        if (first != error.Unsupported) return first;
+        // The front end cannot read the Taiwanese characters: the stretch is shown to it as 的, same length
+        // (`engine.py:618-622`), and that is also what the prompt says.
+        const safe = try safeText(aa, text, offs, tls);
+        const zsafe = control.zhText(aa, safe, keep) catch return error.BadUtf8;
+        return runMandarin(g, aa, deps, zsafe, overrides);
+    };
+}
+
+fn safeText(aa: Allocator, text: []const u8, offs: fplan.Offsets, tls: []const taiwanese.Span) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch return error.BadUtf8;
+        const cp = std.unicode.utf8Decode(text[i..][0..n]) catch return error.BadUtf8;
+        var in_tl = false;
+        for (tls) |sp| if (i >= sp.a and i < sp.b) {
+            in_tl = true;
+        };
+        if (in_tl and !isPunctOrSpace(cp)) try out.appendSlice(aa, "的") else try out.appendSlice(aa, text[i..][0..n]);
+        i += n;
+    }
+    _ = offs;
+    return out.toOwnedSlice(aa);
+}
+
+fn isPunctOrSpace(cp: u21) bool {
+    return switch (cp) {
+        '，', '、', ',', ':', '：', '；', ';', '。', '！', '？', '!', '?', ' ', '\t', '\n', '\r' => true,
+        else => false,
+    };
+}
+
+const Spliced = struct {
+    words: []fplan.Word,
+    fn deinit(self: *Spliced) void {
+        _ = self;
+    }
+};
+
+/// The final word list of a spliced chunk: the front end's words outside the Tâi-lô stretches, and one word (or one
+/// per character) per stretch with its Tâi-lô phones and the token of the word it replaced.
+fn splice(
+    g: *Graph,
+    aa: Allocator,
+    deps: Deps,
+    text: []const u8,
+    offs: fplan.Offsets,
+    base: []const fplan.Word,
+    tls: []const taiwanese.Span,
+) Error!Spliced {
+    _ = g;
+    _ = deps;
+    var out: std.ArrayList(fplan.Word) = .empty;
+    var hit: usize = 0;
+    for (base) |w| {
+        const k: ?usize = blk: {
+            for (tls, 0..) |sp, j| {
+                const a = offs.cpAt(sp.a) orelse continue;
+                const b = offs.cpAt(sp.b) orelse continue;
+                if (w.span[0] < b and w.span[1] > a) break :blk j;
+            }
+            break :blk null;
+        };
+        const at = k orelse {
+            try out.append(aa, w);
+            continue;
+        };
+        if (at < hit) continue;
+        hit = at + 1;
+        const sp = tls[at];
+        const a = offs.cpAt(sp.a) orelse return error.BadTokens;
+        const b = offs.cpAt(sp.b) orelse return error.BadTokens;
+        const parsed = taiwanese.parseTailo(aa, sp.tl, false) catch {
+            kit.log.err("[tts_bluemagpie_v2] frontend: not Tâi-Lô syllables: {s}", .{sp.tl});
+            return error.Unsupported;
+        };
+        defer parsed.deinit(aa);
+        const syl = parsed.syllables;
+        if (syl.len == 0) return error.Unsupported;
+        for (syl) |s| if (taiwanese.phones(s, false) == null) {
+            kit.log.err("[tts_bluemagpie_v2] frontend: not Tâi-Lô syllables: {s}", .{sp.tl});
+            return error.Unsupported;
+        };
+        const inside: []const fplan.Word = blk: {
+            var sel: std.ArrayList(fplan.Word) = .empty;
+            for (base) |x| if (x.span[0] < b and x.span[1] > a) try sel.append(aa, x);
+            break :blk try sel.toOwnedSlice(aa);
+        };
+        if (inside.len == 0) return error.BadTokens;
+        const han = try spokenCps(aa, text, offs, a, b);
+        if (han.len == syl.len) {
+            for (han, syl) |ch, s| {
+                const ph = taiwanese.phones(s, false) orelse return error.Unsupported;
+                var syms: std.ArrayList([]const u8) = .empty;
+                for (ph.slice()) |part| try syms.append(aa, try rowName(aa, part.row));
+                try out.append(aa, .{ .span = .{ ch, ch + 1 }, .phones = try syms.toOwnedSlice(aa), .lang = "nan", .token = tokenIn(inside, ch) });
+            }
+        } else {
+            var syms: std.ArrayList([]const u8) = .empty;
+            for (syl) |s| {
+                const ph = taiwanese.phones(s, false) orelse return error.Unsupported;
+                for (ph.slice()) |part| try syms.append(aa, try rowName(aa, part.row));
+            }
+            try out.append(aa, .{ .span = .{ a, b }, .phones = try syms.toOwnedSlice(aa), .lang = "nan", .token = tokenIn(inside, a) });
+        }
+    }
+    return .{ .words = try out.toOwnedSlice(aa) };
+}
+
+fn tokenIn(words: []const fplan.Word, cp: usize) u32 {
+    for (words) |w| if (w.span[0] <= cp and cp < w.span[1]) return w.token;
+    return words[0].token;
+}
+
+fn spokenCps(aa: Allocator, text: []const u8, offs: fplan.Offsets, a: usize, b: usize) ![]usize {
+    var out: std.ArrayList(usize) = .empty;
+    var i = a;
+    while (i < b) : (i += 1) {
+        const cp = std.unicode.utf8Decode(text[offs.byteAt(i)..offs.byteAt(i + 1)]) catch continue;
+        if (fplan.spoken(cp)) try out.append(aa, i);
+    }
+    return out.toOwnedSlice(aa);
+}
+
+// ── the number reader (`reading/num_reader.py:70-127`) ──
+
+const NumberHook = struct {
+    g: *Graph,
+    deps: Deps,
+
+    fn apply(ctx: ?*anyopaque, a: Allocator, text: []const u8) control.Error![]u8 {
+        const self: *NumberHook = @ptrCast(@alignCast(ctx.?));
+        return self.run(a, text) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => {
+                kit.log.err("[tts_bluemagpie_v2] frontend: the number reader: {s}", .{@errorName(err)});
+                return error.Refused;
+            },
+        };
+    }
+
+    fn run(self: *NumberHook, a: Allocator, text: []const u8) Error![]u8 {
+        // `if not re.search(r'\d', text): return text` (`num_reader.py:110-111`).
+        if (!hasDigit(text)) return a.dupe(u8, text);
+        const ruled = control.rules(a, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadUtf8,
+        };
+        defer a.free(ruled);
+        var out: std.ArrayList(u8) = .empty;
+        var sents = fplan.Sentences{ .text = ruled };
+        while (sents.next()) |sentence| {
+            const runs = fplan.ints(a, sentence) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.Unsupported,
+            };
+            defer a.free(runs);
+            var chosen: []bool = &.{};
+            defer if (chosen.len != 0) a.free(chosen);
+            if (runs.len != 0) chosen = try self.decide(a, sentence, runs);
+            const one = fplan.rewriteSentence(a, sentence, chosen) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.Unsupported,
+            };
+            defer a.free(one);
+            try out.appendSlice(a, one);
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    /// `NumberReader.decide` (`num_reader.py:70-86`): the prompt's states at [last digit, +1, +2, prompt last],
+    /// and the head's probability that the digit-by-digit class wins, above 0.5.
+    fn decide(self: *NumberHook, a: Allocator, sentence: []const u8, runs: []const fplan.Int) Error![]bool {
+        const store = self.deps.heads orelse return error.Unsupported;
+        const bp = self.deps.barbet orelse return error.Unsupported;
+        const bytes = barbet_plan.renderPrompt(a, null, sentence) catch return error.Unsupported;
+        defer a.free(bytes);
+        const enc = tokens.encode(a, self.deps.tok, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unsupported,
+        };
+        defer a.free(enc.offsets);
+        const lm = tokens_plan.lmOffset(bytes, sentence) catch return error.BadTokens;
+        const n = enc.ids.len;
+
+        var rows: std.ArrayList(i32) = .empty;
+        defer rows.deinit(a);
+        var digits: std.ArrayList(i32) = .empty;
+        defer digits.deinit(a);
+        for (runs) |r| {
+            const pos = lm + cpIndexAt(sentence, r.end - 1);
+            var t: usize = 0;
+            for (enc.offsets, 0..) |o, i| if (o.start <= pos and pos < o.end) {
+                t = i;
+            };
+            for ([_]usize{ t, @min(t + 1, n - 1), @min(t + 2, n - 1), n - 1 }) |row| try rows.append(a, @intCast(row));
+            try digits.append(a, r.digits);
+        }
+
+        var sc = self.g.scope();
+        defer sc.deinit();
+        const hs = bp.forward(&sc, enc.ids[0..n]) catch |err| return mapMlx(err);
+        const idx = try sc.fromSlice(i32, rows.items, &.{ @intCast(runs.len), 4 });
+        const picked = try sc.take(hs, idx, 0);
+        const states = try sc.reshape(picked, &.{ @intCast(runs.len), 4 * 1536 });
+        const mean = ops.weight(store, "mean") catch |err| return mapMlx(err);
+        const sd = ops.weight(store, "sd") catch |err| return mapMlx(err);
+        const norm = heads.NumberReader.normalise(&sc, states, mean, sd) catch |err| return mapMlx(err);
+        const darr = try sc.fromSlice(i32, digits.items, &.{@intCast(digits.items.len)});
+        const logits = heads.NumberReader.forward(&sc, store, norm, darr) catch |err| return mapMlx(err);
+        const host = ops.readF32(&sc, logits) catch |err| return mapMlx(err);
+        defer a.free(host);
+        const out = try a.alloc(bool, runs.len);
+        for (runs, 0..) |_, i| {
+            const l0 = host[i * 2];
+            const l1 = host[i * 2 + 1];
+            const m = @max(l0, l1);
+            const p1 = @exp(l1 - m) / (@exp(l0 - m) + @exp(l1 - m));
+            out[i] = p1 > 0.5;
+        }
+        return out;
+    }
+};
+
+fn mapMlx(err: anyerror) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MissingTensor, error.BadFixture => error.MissingTensor,
+        error.BadShape => error.BadShape,
+        else => error.MlxError,
+    };
+}
+
+fn hasDigit(text: []const u8) bool {
+    var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp >= '0' and cp <= '9') return true;
+        if (cp >= 0xFF10 and cp <= 0xFF19) return true;
+    }
+    return false;
+}
+
+fn cpIndexAt(s: []const u8, byte: usize) usize {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < byte and i < s.len) : (n += 1) i += std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+    return n;
+}
+
+// ── the English compound split (`engine.py:426-431`) ──
+
+const SplitHook = struct {
+    deps: Deps,
+
+    fn apply(ctx: ?*anyopaque, a: Allocator, text: []const u8) control.Error![]u8 {
+        const self: *SplitHook = @ptrCast(@alignCast(ctx.?));
+        return self.run(a, text) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.Refused,
+        };
+    }
+
+    fn run(self: *SplitHook, a: Allocator, text: []const u8) Error![]u8 {
+        const lex = self.deps.english orelse return a.dupe(u8, text);
+        var src = HeadSource{ .deps = self.deps };
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (!isLatin(text[i])) {
+                try out.append(a, text[i]);
+                i += 1;
+                continue;
+            }
+            var j = i + 1;
+            while (j < text.len and (isLatin(text[j]) or text[j] == '\'')) j += 1;
+            const word = text[i..j];
+            // `re.sub(r"[A-Za-z][A-Za-z']{5,}", sub, text)`.
+            const k = if (word.len >= 6) lex.splitAtWith(word, .{ .ctx = @ptrCast(&src), .ask = HeadSource.ask }) catch null else null;
+            if (k) |at| {
+                try out.appendSlice(a, word[0..at]);
+                try out.append(a, ' ');
+                try out.appendSlice(a, word[at..]);
+            } else try out.appendSlice(a, word);
+            i = j;
+        }
+        return out.toOwnedSlice(a);
+    }
+};
+
+fn isLatin(b: u8) bool {
+    return (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
+}
+
+/// `Reader.nbest` through the G2P head (`english_g2p.py:69-71`): `english.zig` calls `ask` only when its tables hold
+/// nothing for the key, at most once per cascade.
+const HeadSource = struct {
+    deps: Deps,
+
+    fn ask(ctx: *anyopaque, a: Allocator, key: []const u8) english.Error!english.Nbest {
+        const self: *HeadSource = @ptrCast(@alignCast(ctx));
+        const store = self.deps.heads orelse return &.{};
+        const s = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(s);
+        var g = Graph.init(a, s);
+        defer g.deinit();
+        const alts = heads.nbest(&g, store, key, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return &.{},
+        };
+        defer heads.freeAlts(a, alts);
+        const out = a.alloc([]const []const u8, alts.len) catch return error.OutOfMemory;
+        for (alts, out) |alt, *dst| {
+            const row = a.alloc([]const u8, alt.tokens.len) catch return error.OutOfMemory;
+            for (alt.tokens, row) |t, *sym| {
+                const idx: usize = @intCast(t);
+                sym.* = if (idx < heads.PHONES.len) heads.PHONES[idx] else "AH";
+            }
+            dst.* = row;
+        }
+        return out;
+    }
+};
+
+// ── the anchor voice (`engine.py:444-448,977`) ──
+
+/// The speaker encoder the engine's `anchor` voice calls: the Kaldi fbank of the rendered chunk (`voice.Fbank`,
+/// mean-subtracted), then CAM++ to the L2-normalised 192-vector (`spk.py:15-30`).
+pub const SpeakerCtx = struct {
+    a: Allocator,
+    stream: mlx.mlx_stream,
+    fbank: voice.Fbank,
+    cam: *const campplus.CamPlus,
+
+    pub fn speaker(self: *SpeakerCtx) engine.Speaker {
+        return .{ .ctx = self, .of = of };
+    }
+
+    fn of(ctx: ?*anyopaque, wav: []const f32) engine.Error![192]f32 {
+        const self: *SpeakerCtx = @ptrCast(@alignCast(ctx.?));
+        var g = Graph.init(self.a, self.stream);
+        defer g.deinit();
+        var sc = g.scope();
+        defer sc.deinit();
+        const x = sc.fromSlice(f32, wav, &.{@intCast(wav.len)}) catch return error.OutOfMemory;
+        const fb = self.fbank.forward(&sc, x) catch return error.BadShape;
+        const sh = mlx.getShape(fb);
+        const f3 = sc.reshape(fb, &.{ 1, sh[0], sh[1] }) catch return error.BadShape;
+        const e = self.cam.forward(&sc, f3) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MlxError,
+        };
+        const host = ops.readF32(&sc, e) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MlxError,
+        };
+        defer g.a.free(host);
+        if (host.len != 192) return error.BadShape;
+        var out: [192]f32 = undefined;
+        @memcpy(&out, host[0..192]);
+        return out;
+    }
+};

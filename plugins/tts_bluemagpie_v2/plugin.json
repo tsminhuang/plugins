@@ -6,7 +6,9 @@
   "summary": "BlueMagpie-TTS V2 speech at 16 kHz: a frozen Barbet text encoder, a timing plan on a 10 ms grid, an 8-step flow renderer and an iSTFT decoder.",
   "models": [],
   "requires_mlx_serve": ">=26.11.4",
-  "fixture": "kit",
+  "fixture": "none",
   "maintainers": [],
-  "license": "MIT"
+  "license": "MIT",
+  "test_step": "test",
+  "fixture_reason": "the smallest loadable pack is the real 1.5 GiB renderer plus the gated 2 GiB Barbet release; scripts/check.sh runs this plugin's tests and --model instead"
 }

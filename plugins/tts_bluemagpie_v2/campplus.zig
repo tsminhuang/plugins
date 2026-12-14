@@ -481,6 +481,12 @@ fn intValue(v: std.json.Value) Error!u32 {
     };
 }
 
+/// The converter's sidecar (`tools/onnx_to_safetensors.py`'s `geometry`), read from the same JSON shape as a fixture,
+/// for the plugin's load (`plugin.zig`).
+pub fn sidecarGeometry(a: std.mem.Allocator, fx: *ops.Fixture) Error!Geometry {
+    return geometry(a, fx);
+}
+
 /// The fixture's `geometry` object, the converter's sidecar under another name.
 fn geometry(a: std.mem.Allocator, fx: *ops.Fixture) Error!Geometry {
     const obj = switch (try ops.Fixture.at(fx.root, "geometry")) {
