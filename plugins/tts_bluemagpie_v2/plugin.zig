@@ -39,6 +39,7 @@ const g2p_zh = @import("g2p_zh.zig");
 const campplus = @import("campplus.zig");
 const voice = @import("voice.zig");
 const barbet = @import("barbet.zig");
+const tokens = @import("tokens.zig");
 
 pub const plugin = config.plugin;
 
@@ -84,7 +85,7 @@ const Engine = struct {
     cam: campplus.CamPlus,
     fbank: voice.Fbank,
 
-    tok: kit.tokenizer.Tokenizer,
+    tok: tokens.kit_tokenizer.Tokenizer,
     /// Heap boxes, not fields: `frontend.loadMandarin` keeps these two addresses for the front end's whole life
     /// (`frontend.zig:480-501`), so a by-value field's address would end with `loadPack`'s frame.
     segmenter: *pkuseg.Segmenter,
@@ -430,7 +431,7 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
 
     var cam_geo = try campplusGeometry(a, dir, cfg.campplus_sidecar);
     errdefer cam_geo.deinit(a);
-    var tok = kit.tokenizer.loadTokenizer(io, a, root) catch |err| {
+    var tok = tokens.kit_tokenizer.loadTokenizer(io, a, root) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tokenizer, @errorName(err) });
         return if (err == error.OutOfMemory) error.OutOfMemory else error.TokenizerInvalid;
     };

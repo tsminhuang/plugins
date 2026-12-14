@@ -23,6 +23,10 @@ const barbet_plan = @import("barbet_plan.zig");
 
 pub const Offset = plan.Offset;
 
+/// The kit's tokenizer. It is `kit.tokenizer` at the repo's `MLX_SERVE_REF`, and one namespace deeper in the 26.12.2
+/// release kit (`kit.tokenizer.tokenizer`); `sdk/tokenizer/` is the same code in both.
+pub const kit_tokenizer = if (@hasDecl(kit.tokenizer, "Tokenizer")) kit.tokenizer else kit.tokenizer.tokenizer;
+
 pub const Error = error{
     OutOfMemory,
     /// A prompt that is not UTF-8.

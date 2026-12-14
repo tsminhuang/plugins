@@ -73,7 +73,7 @@ pub const Error = error{
 
 /// What a request runs on: the loaded tables and weights, then the switches the pack states.
 pub const Deps = struct {
-    tok: *const kit.tokenizer.Tokenizer,
+    tok: *const tokens.kit_tokenizer.Tokenizer,
     segmenter: *const pkuseg.Segmenter,
     mandarin: *const mandarin.Frontend,
     english: ?*const english.Lexicon = null,
@@ -1166,7 +1166,7 @@ test "tts_bluemagpie_v2 frontend: a hyphenated Tâi-lô reading takes its sandhi
     var simplify = try config.parseSimplify(a, sjson, &diag);
     defer simplify.deinit();
 
-    var tok = try kit.tokenizer.loadTokenizer(io, a, tokdir);
+    var tok = try tokens.kit_tokenizer.loadTokenizer(io, a, tokdir);
     defer tok.deinit();
     const seg_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ pack, cfg.tables.pkuseg });
     defer a.free(seg_path);
@@ -1400,7 +1400,7 @@ test "tts_bluemagpie_v2 frontend: the reference's 188 serve-configuration chunks
         try pairs.append(aa, .{ @intCast(p.array.items[0].integer), @intCast(p.array.items[1].integer) });
     }
 
-    var tok = try kit.tokenizer.loadTokenizer(io, a, tokdir);
+    var tok = try tokens.kit_tokenizer.loadTokenizer(io, a, tokdir);
     defer tok.deinit();
     var segmenter = try pkuseg.Segmenter.load(a, segdir);
     defer segmenter.deinit();
