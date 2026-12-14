@@ -123,6 +123,8 @@ pub const CausalVocosDecoder = struct {
         x = try causalConv(&c, x, try weight(&c, w, &.{prefix ++ "stem.weight"}), try weight(&c, w, &.{prefix ++ "stem.bias"}), 1);
         for (0..geo.n50) |i| {
             const next = try convNextBlock(&c, w, "blocks50", i, x);
+            // MLX is lazy: without a boundary here every block's intermediates live until the chunk is evaluated.
+            try mlx.check(mlx.mlx_array_eval(next));
             c.drop(x);
             x = next;
         }
@@ -130,8 +132,10 @@ pub const CausalVocosDecoder = struct {
         // (`decoder/model.py:76`).
         const up = try c.convTranspose1d(x, try c.transpose(try weight(&c, w, &.{prefix ++ "up.weight"}), &.{ 1, 2, 0 }), 2, 0, 1, 0, 1);
         x = try c.add(up, try weight(&c, w, &.{prefix ++ "up.bias"}));
+        try mlx.check(mlx.mlx_array_eval(x));
         for (0..geo.n100) |i| {
             const next = try convNextBlock(&c, w, "blocks100", i, x);
+            try mlx.check(mlx.mlx_array_eval(next));
             c.drop(x);
             x = next;
         }
