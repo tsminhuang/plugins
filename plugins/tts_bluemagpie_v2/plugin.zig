@@ -81,9 +81,11 @@ const Engine = struct {
     fbank: voice.Fbank,
 
     tok: kit.tokenizer.Tokenizer,
-    segmenter: pkuseg.Segmenter,
+    /// Heap boxes, not fields: `frontend.loadMandarin` keeps these two addresses for the front end's whole life
+    /// (`frontend.zig:480-501`), so a by-value field's address would end with `loadPack`'s frame.
+    segmenter: *pkuseg.Segmenter,
     zh: frontend.Mandarin,
-    lex: english.Lexicon,
+    lex: *english.Lexicon,
     tl: taiwanese.Frontend,
     g2p: g2p_zh.Table,
     render: engine.Engine,
@@ -99,9 +101,9 @@ const Engine = struct {
     fn deps(self: *const Engine) frontend.Deps {
         return .{
             .tok = &self.tok,
-            .segmenter = &self.segmenter,
+            .segmenter = self.segmenter,
             .mandarin = &self.zh.frontend,
-            .english = &self.lex,
+            .english = self.lex,
             .taiwanese = &self.tl,
             .g2p = &self.g2p,
             .heads = &self.heads,
@@ -345,7 +347,9 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
 
     const segpath = try join(a, root, cfg.tables.pkuseg);
     defer a.free(segpath);
-    var segmenter = pkuseg.Segmenter.load(a, segpath) catch |err| {
+    const segmenter = try a.create(pkuseg.Segmenter);
+    errdefer a.destroy(segmenter);
+    segmenter.* = pkuseg.Segmenter.load(a, segpath) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.pkuseg, @errorName(err) });
         return if (err == error.OutOfMemory) error.OutOfMemory else error.SegmenterInvalid;
     };
@@ -353,7 +357,9 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
 
     const enpath = try join(a, root, cfg.tables.english);
     defer a.free(enpath);
-    var lex = english.Lexicon.load(a, enpath) catch |err| {
+    const lex = try a.create(english.Lexicon);
+    errdefer a.destroy(lex);
+    lex.* = english.Lexicon.load(a, enpath) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.english, @errorName(err) });
         return if (err == error.OutOfMemory) error.OutOfMemory else error.EnglishInvalid;
     };
@@ -377,7 +383,7 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
 
     const zhpath = try join(a, root, cfg.tables.mandarin);
     defer a.free(zhpath);
-    var zh = frontend.loadMandarin(a, zhpath, &segmenter, &lex, .{ .pairs = simplify.pairs }, null) catch |err| {
+    var zh = frontend.loadMandarin(a, zhpath, segmenter, lex, .{ .pairs = simplify.pairs }, null) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.mandarin, @errorName(err) });
         return if (err == error.OutOfMemory) error.OutOfMemory else error.MandarinInvalid;
     };
@@ -520,8 +526,10 @@ fn unload(env: *anyopaque) callconv(.c) void {
     e.g2p.deinit();
     e.tl.deinit();
     e.lex.deinit();
+    e.a.destroy(e.lex);
     e.zh.deinit(a);
     e.segmenter.deinit();
+    e.a.destroy(e.segmenter);
     e.tok.deinit();
     e.campplus_w.deinit();
     e.barbet_w.deinit();
@@ -899,4 +907,7 @@ test "tts_bluemagpie_v2 plugin: the render stack points into the engine, never i
     try testing.expectEqual(@intFromPtr(&e.vocab.renderer), @intFromPtr(e.render.renderer_vocab));
     try testing.expectEqual(@intFromPtr(&e.vocab.timing), @intFromPtr(e.render.timing_vocab));
     try testing.expectEqual(@intFromPtr(&e.elasticity.map), @intFromPtr(e.render.elasticity));
+    // The front end's two ports (`frontend.zig:492-501`): heap boxes, because `loadMandarin` keeps the addresses.
+    try testing.expectEqual(@intFromPtr(e.segmenter), @intFromPtr(e.zh.ctx.segmenter));
+    try testing.expectEqual(@intFromPtr(e.lex), @intFromPtr(e.zh.ctx.english.?));
 }
