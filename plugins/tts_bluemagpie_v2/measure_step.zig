@@ -9,6 +9,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const abi = kit.abi.media;
 const plugin = @import("plugin.zig");
+const request = @import("request.zig");
 
 fn nowMs(io: std.Io) f64 {
     const t = std.Io.Clock.Timestamp.now(io, .awake);
@@ -62,6 +63,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = mlx.mlx_reset_peak_memory();
 
     const bill = plugin.table.bill_request(&dir, &machine, abi.Str.of(body));
+    // The chunks the front end aims for: one per `max_chars` code points (`control.zig` splits where an unprotected
+    // text exceeds it; a protected span makes fewer). The engine keeps its own count; this row states the aim.
+    var chunks_est: u64 = 0;
+    {
+        var pbuf: [64 << 10]u8 = undefined;
+        const parsed = request.parse(&pbuf, body, .{});
+        if (parsed.case == .ok) {
+            const cps = std.unicode.utf8CountCodepoints(parsed.body.text) catch 0;
+            chunks_est = (cps + parsed.body.max_chars - 1) / parsed.body.max_chars;
+        }
+    }
     var req = abi.Request{ .body = abi.Str.of(body), .machine = &machine, .dir = &dir, .model_id = abi.Str.of("bluemagpie_tts_v2") };
     const progress = abi.Progress{ .ctx = null, .report = noReport, .boundary = neverLeft };
     const t0 = nowMs(io);
@@ -76,9 +88,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // a WAV's data chunk: 16 kHz mono 16-bit, so two bytes a sample past the 44-byte header
         samples = if (out.len > 44) (out.len - 44) / 2 else 0;
     }
-    std.debug.print("STEP {{\"body\":\"{s}\",\"verdict\":\"{s}\",\"why\":\"{s}\",\"samples\":{d},\"audio_s\":{d:.2},\"wall_ms\":{d:.0},\"peak_above_base\":{d},\"base\":{d},\"bill\":{d},\"grant\":{d},\"under_bill\":{s}}}\n", .{
-        body_path,                                 @tagName(v.code), v.why.slice(), samples, @as(f64, @floatFromInt(samples)) / 16000.0,
-        wall,                                      peak -| base,     base,          bill,    grant,
-        if (peak -| base <= bill) "yes" else "NO",
+    std.debug.print("STEP {{\"body\":\"{s}\",\"verdict\":\"{s}\",\"why\":\"{s}\",\"samples\":{d},\"audio_s\":{d:.2},\"wall_ms\":{d:.0},\"peak_above_base\":{d},\"base\":{d},\"bill\":{d},\"grant\":{d},\"chunks_est\":{d},\"under_bill\":{s}}}\n", .{
+        body_path,  @tagName(v.code),                          v.why.slice(), samples, @as(f64, @floatFromInt(samples)) / 16000.0,
+        wall,       peak -| base,                              base,          bill,    grant,
+        chunks_est, if (peak -| base <= bill) "yes" else "NO",
     });
 }
