@@ -6,4 +6,6 @@
 comptime {
     _ = @import("ops.zig");
     _ = @import("decode.zig");
+    _ = @import("score.zig");
+    _ = @import("voice.zig");
 }

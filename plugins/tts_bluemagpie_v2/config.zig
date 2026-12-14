@@ -16,6 +16,8 @@ comptime {
     _ = @import("fixture.zig");
     _ = @import("request.zig");
     _ = @import("decode_plan.zig");
+    _ = @import("score_plan.zig");
+    _ = @import("voice_plan.zig");
 }
 
 pub const sample_rate = 16000;
