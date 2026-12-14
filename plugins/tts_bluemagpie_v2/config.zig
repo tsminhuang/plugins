@@ -19,10 +19,20 @@
 //!   campplus.safetensors  the CAM++ speaker encoder (ONNX initializers, unchanged names) and its `.json` sidecar
 //!                         (the geometry the weights no longer state; `tools/onnx_to_safetensors.py`)
 //!
-//! and the tables under `tables/`: `pkuseg/` (the segmenter), `mandarin/` (the MFA dictionary and lookups),
-//! `english/english.bin`, `taiwanese/`, `g2p_zh/`, and `phone_stats.json` (the per-phone elasticity column,
-//! `prosody.py:48-50`). `logdur_v7.json` (the tempo statistics) is copied for completeness; no ported module reads
-//! it yet, because `engine.zig` never takes the tempo path (`request.zig` refuses `tempo`).
+//! and the six tables under `tables/` this file names, each a folder a module reads whole (except `phone_stats.json`):
+//!
+//!   pkuseg/       `meta.json` and the `seg/`, `postag/`, `unicode/` and `hanzi/` boards (`pkuseg.zig:624-676`)
+//!   mandarin/     `dictionary.bin`, `pinyin.bin`, `stats.bin`, `memo.bin`, `unicode.bin`, `zhuyin.bin`,
+//!                 `inventory.bin`, `pins.bin` and `simplify.json` (`frontend.loadMandarin`, `parseSimplify`)
+//!   english/      `english.bin` (`english.Lexicon.load`)
+//!   taiwanese/    `zh2tw.bin`, `han2tl.bin`, `tl_words.bin` and `kautian.ods` (`taiwanese.zig:988-997`)
+//!   g2p_zh/       the G2P tables (`g2p_zh.Table.load`)
+//!   phone_stats.json  the per-phone elasticity column (`prosody.py:48-50`, `engine.py:207`)
+//!
+//! A file no module opens is carried for provenance and never named here: `tables/taiwanese/tailo_syllables.json`,
+//! `tables/taiwanese/tl_logdur.json`, every folder's `PROVENANCE.json`, and the tempo statistics (`logdur_v7.json`),
+//! which no port reads because `engine.zig` never takes the tempo path (`request.zig` refuses `tempo`). `billLoad`
+//! walks the folders, so those files are billed even though no code names them.
 //!
 //! # `config.json`
 //!
@@ -337,6 +347,18 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!Co
     return cfg;
 }
 
+/// `geometry.score_width` and `flow_width` size `billRequest`'s condition and flow terms, while the loaded weights
+/// state those widths themselves (`score.Stack.width`, `flow.Geometry.width`). A `config.json` that states another
+/// number would bill a lower bound for every request, so `load` compares them and refuses the pack by name
+/// (`plugin.zig:loadPack`); `latent_dim` and `state_dim` are pinned to the reference's by `parseConfig` above.
+pub fn checkGeometry(geo: Geometry, score_width: u64, flow_width: u64, diag: *Diag, a: std.mem.Allocator) Error!void {
+    resetDiag(diag);
+    if (score_width != geo.score_width)
+        return fail(diag, a, error.UnsupportedGeometry, "geometry.score_width is {d} but the renderer's score output is {d} wide", .{ geo.score_width, score_width });
+    if (flow_width != geo.flow_width)
+        return fail(diag, a, error.UnsupportedGeometry, "geometry.flow_width is {d} but the renderer's flow is {d} wide", .{ geo.flow_width, flow_width });
+}
+
 // ── vocab.json ──
 
 pub const Vocabs = struct {
@@ -351,6 +373,12 @@ pub const Vocabs = struct {
     }
 };
 
+/// The reference's two table sizes (`vocab.json` below): `build_system_v6`'s 614 renderer rows and `vocabulary_of`'s
+/// 316 timing rows. A pack that states another size cannot be the release this engine was ported from: the rows are
+/// addressed arithmetically (`taiwanese.zig:44-46`, `frontend_plan.zig:455-463`), so a short table is a wrong table.
+pub const renderer_rows: u32 = 614;
+pub const timing_rows: u32 = 316;
+
 /// `vocab.json`: the two symbol tables, each a contiguous 0-based row map, names at most 64 bytes.
 pub fn parseVocab(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!Vocabs {
     resetDiag(diag);
@@ -359,6 +387,7 @@ pub fn parseVocab(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!Voc
     const aa = arena.allocator();
     const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.DuplicateField => return fail(diag, a, error.BadConfig, "vocab.json names a symbol twice", .{}),
         else => return fail(diag, a, error.BadConfig, "vocab.json does not parse", .{}),
     };
     if (root != .object) return fail(diag, a, error.BadConfig, "vocab.json must be an object", .{});
@@ -369,7 +398,9 @@ pub fn parseVocab(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!Voc
         var map: plan.Vocab = .empty;
         errdefer map.deinit(aa);
         const items = v.object;
-        if (items.count() == 0 or items.count() > 4096) return fail(diag, a, error.UnsupportedGeometry, "vocab.json's {s} must hold 1..4096 symbols", .{which});
+        const want: usize = if (std.mem.eql(u8, which, "renderer")) renderer_rows else timing_rows;
+        if (items.count() != want)
+            return fail(diag, a, error.UnsupportedGeometry, "vocab.json's {s} must hold the reference's {d} rows, not {d}", .{ which, want, items.count() });
         var seen = try aa.alloc(bool, items.count());
         @memset(seen, false);
         var it = items.iterator();
@@ -415,8 +446,9 @@ pub fn parseElasticity(a: std.mem.Allocator, json: []const u8, diag: *Diag) Erro
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const aa = arena.allocator();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{}) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.DuplicateField => return fail(diag, a, error.BadConfig, "phone_stats.json names a phone twice", .{}),
         else => return fail(diag, a, error.BadConfig, "phone_stats.json does not parse", .{}),
     };
     if (root != .object) return fail(diag, a, error.BadConfig, "phone_stats.json must be an object", .{});
@@ -459,8 +491,11 @@ pub fn parseSimplify(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
     const aa = arena.allocator();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{}) catch |err| switch (err) {
+    // `duplicate_field_behavior` as in the other two parsers: a pair is an array, so an object anywhere in this file
+    // is refused below, but a duplicated key must not be resolved by "the last one wins" anywhere in a pack.
+    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.DuplicateField => return fail(diag, a, error.BadConfig, "simplify.json names a key twice", .{}),
         else => return fail(diag, a, error.BadConfig, "simplify.json does not parse", .{}),
     };
     if (root != .array) return fail(diag, a, error.BadConfig, "simplify.json must be an array of pairs", .{});
@@ -490,65 +525,86 @@ pub fn caps(_: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     out.* = .{ .routes = .{ .speech = true } };
 }
 
-/// Every file the pack keeps: the weight files, the tokenizer and the two configs, the campplus sidecar, and every
-/// table under `tables/`. Plus `headroom`, the loaded structures' own bytes (documented beside it).
+/// Every file the pack keeps, walked recursively: the weight files, the tokenizer and the two configs, the campplus
+/// sidecar, and every table under `tables/` at any depth (`tables/pkuseg/seg/weights.bin` is three folders down,
+/// `pkuseg.zig:652-677`). A walk, not a list of names, so a converter that adds a shard is still billed.
 pub fn billLoad(dir: *const abi.PackDir, _: *const abi.Machine) callconv(.c) u64 {
-    return packBytes(dir);
-}
-
-/// The pack's bytes by walking its root and `tables/` (one level below it: `tables/<lang>/<file>`), plus the
-/// plugins' bookkeeping. A walk, not a list of names, so a converter that adds a shard is still billed.
-fn packBytes(dir: *const abi.PackDir) u64 {
     var total: u64 = 0;
-    var root_buf: [8 * 1024]u8 = undefined;
-    var root = dir.entries("", &root_buf) orelse return 0;
-    while (root.next()) |name| {
-        if (std.mem.endsWith(u8, name, "/")) {
-            const folder = name[0 .. name.len - 1];
-            if (std.mem.eql(u8, folder, "tables")) {
-                var mid_buf: [8 * 1024]u8 = undefined;
-                var mid = dir.entries(folder, &mid_buf) orelse continue;
-                while (mid.next()) |inner| {
-                    if (!std.mem.endsWith(u8, inner, "/")) {
-                        total +|= fileUnder(dir, folder, inner);
-                        continue;
-                    }
-                    var leaf_buf: [8 * 1024]u8 = undefined;
-                    var leaf = dir.entries(inner[0 .. inner.len - 1], &leaf_buf) orelse continue;
-                    while (leaf.next()) |leaf_name| {
-                        if (std.mem.endsWith(u8, leaf_name, "/")) continue;
-                        total +|= fileUnder(dir, inner[0 .. inner.len - 1], leaf_name);
-                    }
-                }
-            }
-            continue;
-        }
-        total +|= dir.fileBytes(name);
-    }
+    walk(dir, "", 0, &total) catch |err| {
+        // The host reads 0 as "this pack costs nothing" and refuses such a bill, and a partial walk is a lower
+        // bound on a pack whose files cannot be listed. `load` refuses this pack by name (`plugin.zig:loadPack`),
+        // so no request ever runs against the number; meanwhile the answer is "more than the machine has".
+        kit.log.err("[tts_bluemagpie_v2] bill_load: {s}", .{@errorName(err)});
+        return std.math.maxInt(u64);
+    };
     return total;
 }
 
-fn fileUnder(dir: *const abi.PackDir, folder: []const u8, name: []const u8) u64 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    return dir.fileBytes(std.fmt.bufPrint(&buf, "{s}/{s}", .{ folder, name }) catch return 0);
+pub const Listing = error{
+    /// A folder's listing does not fit the reader's buffer (`PackDir.list` answered `too_large`).
+    ListingOverflow,
+    /// A folder the parent listed does not read.
+    ListingFailed,
+    /// The tree nests deeper than any pack this family writes.
+    TooDeep,
+};
+
+/// A pack's tables sit at most two folders below `tables/` (`tables/pkuseg/seg/`); the bound keeps a crafted tree
+/// from choosing this walk's stack depth.
+const max_depth = 4;
+
+/// Every file the pack keeps, in bytes: `billLoad` reserves it, and `load` walks it once so a pack whose folders
+/// the reader cannot list is refused by name before anything is allocated (`plugin.zig:loadPack`).
+pub fn packBytes(dir: *const abi.PackDir) Listing!u64 {
+    var total: u64 = 0;
+    try walk(dir, "", 0, &total);
+    return total;
+}
+
+/// `rel` ("" is the pack root) into `total` recursively, entry by entry, following the folder markers `list` writes.
+fn walk(dir: *const abi.PackDir, rel: []const u8, depth: u8, total: *u64) Listing!void {
+    if (depth > max_depth) return error.TooDeep;
+    var buf: [8 * 1024]u8 = undefined;
+    var len: usize = 0;
+    const v = dir.list(dir.ctx, abi.Str.of(rel), &buf, buf.len, &len);
+    if (!v.isOk()) return if (v.code == .too_large) error.ListingOverflow else error.ListingFailed;
+    var rest = buf[0..len];
+    while (rest.len != 0) {
+        const end = std.mem.indexOfScalar(u8, rest, 0) orelse return error.ListingFailed;
+        const name = rest[0..end];
+        rest = rest[end + 1 ..];
+        if (name.len == 0) continue;
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const sep = if (rel.len == 0) "" else "/";
+        if (std.mem.endsWith(u8, name, "/")) {
+            const child = std.fmt.bufPrint(&path, "{s}{s}{s}", .{ rel, sep, name[0 .. name.len - 1] }) catch
+                return error.ListingOverflow;
+            try walk(dir, child, depth + 1, total);
+        } else {
+            const file = std.fmt.bufPrint(&path, "{s}{s}{s}", .{ rel, sep, name }) catch return error.ListingOverflow;
+            total.* +|= dir.fileBytes(file);
+        }
+    }
 }
 
 /// One request's whole peak above the load, as the scheduler reserves it: `engine.Bill`'s terms for the longest
-/// chunk of the request, its assembled waveform, and the front end's own arrays.
+/// chunk of the request, its assembled waveform, the front end's own arrays and the number reader's pass.
 ///
-/// The body's own numbers bound the rest: `max_chars` the chunk length, `duration` the output length, and without
-/// it 40 ticks (0.4 s) per code point of text — measured on the tiny pack at 26 ticks per Mandarin character and
-/// 37 per spelled English letter, so 40 covers both with the pauses. The token bound is four tokens per code point
-/// (a byte-level BPE never produces more) plus the role prefix; units eight per code point (a one-letter English
-/// word is at most seven letter-name phones). The geometry's widths come from the pack's `config.json`, which the
-/// converter reads off the checkpoints, so the bill needs no device and no weights.
+/// The body's own numbers bound the time line: `duration` is the output length, and without it 40 ticks (0.4 s) per
+/// code point of text — measured on the tiny pack at 26 ticks per Mandarin character and 37 per spelled English
+/// letter, so 40 covers both with the pauses. They do not bound the front end: `max_chars` splits the text, but
+/// `splitSpans` never cuts inside a protected span (`control.zig:740-756`), so one `[X]{2.0}` attribute makes a
+/// chunk as long as the text; the description and the Tâi-lô attributes are front-end work the caps do not see.
+/// Both are sized from the raw text below, and the loaded pack's geometry is checked against its weights at load
+/// (`checkGeometry`), so a `config.json` that understates a width cannot under-bill a pack that stays loaded.
 pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
     return requestBill(hints(dir, body.slice()));
 }
 
 const Hints = struct {
     text_cp: u64 = 0,
-    per_chunk_cp: u64 = 60,
+    desc_cp: u64 = 0,
+    max_chars: u64 = 60,
     chunks: u64 = 1,
     duration: ?f64 = null,
     score_width: u32 = 1024,
@@ -557,21 +613,22 @@ const Hints = struct {
 
 fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
     var buf: [64 << 10]u8 = undefined;
-    var h = Hints{};
-    // The caps bound a body that does not parse: the host refuses it before allocating anything, and this bill is
-    // the reservation the refusal is judged against.
     const lim = request.Limits{};
-    h.text_cp = lim.text_code_points;
-    h.per_chunk_cp = lim.max_chars;
+    // A body that does not parse is reserved at the caps' maxima, one code point per chunk: the host reserves
+    // before the plugin reads the body, and this bill is the reservation the refusal is judged against.
+    var h = Hints{ .text_cp = lim.text_code_points, .desc_cp = lim.description_code_points, .max_chars = 1 };
     const parsed = request.parse(&buf, body, .{});
     if (parsed.case == .ok) {
         h.duration = parsed.body.duration;
         h.text_cp = std.unicode.utf8CountCodepoints(parsed.body.text) catch 0;
-        h.per_chunk_cp = parsed.body.max_chars;
+        h.max_chars = parsed.body.max_chars;
+        if (parsed.body.description) |d| h.desc_cp = std.unicode.utf8CountCodepoints(d) catch 0;
     }
-    // Two neighbouring pieces are at most `max_chars` each, so a text of `n` code points is at most `2n/m+1` chunks.
-    h.chunks = @min(2 * h.text_cp / @max(1, h.per_chunk_cp) + 1, 4096);
-    // The pack's widths, for the condition and flow terms: the converter reads them off the checkpoints.
+    // Every chunk holds at least one code point, so a text of `n` is at most `n` chunks; `max_chars` is where the
+    // front end aims, so `2n/m+1` bounds the chunks an unprotected text makes.
+    h.chunks = @min(2 * h.text_cp / @max(1, h.max_chars) + 1, 4096);
+    // The pack's widths, for the condition and flow terms: the converter reads them off the checkpoints, and
+    // `plugin.zig` refuses a pack whose weights disagree.
     var cbuf: [64 << 10]u8 = undefined;
     var why: abi.Verdict = .{};
     if (dir.readFile("config.json", &cbuf, &why)) |json| {
@@ -588,8 +645,20 @@ fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
 }
 
 fn requestBill(h: Hints) u64 {
-    const max_l: u64 = 4 * (h.per_chunk_cp + 1) + 32;
-    const max_u: u64 = 8 * (h.per_chunk_cp + 1);
+    // The longest chunk is the whole text: a protected span can wrap it, and the text is what the front end reads.
+    const text = h.text_cp;
+    // Prompt tokens: a byte-level BPE emits at most one token per byte and a code point is at most four bytes, the
+    // number reader rewrites a digit to one Chinese digit (three bytes, one code point, `frontend_plan.zig:412-420`)
+    // and the English split adds one space per word of six letters or more (`frontend.zig:974-980`): five bytes,
+    // hence five tokens, per code point. `renderPrompt` adds four special tokens.
+    const l_text = 5 * text + 32;
+    // The description is tokenized into every chunk's prompt beside that chunk's own text (`frontend.zig:365-380`).
+    const l_desc = 4 * h.desc_cp + 8;
+    const max_l = l_text + l_desc;
+    // Units: a one-letter English word is at most seven letter-name phones, and a Tâi-lô syllable's parts are
+    // disjoint pieces of its own bytes (`taiwanese.zig:196-243`), so a reading of any length yields at most one
+    // phone per byte of it — eight per code point covers both, and the text's bytes cover a whole attribute.
+    const max_u = 8 * text + 8;
     const ticks: u64 = if (h.duration) |d| @intFromFloat(d * 100 + 0.5) else 40 * h.text_cp + 40;
     const max_t: u64 = ticks / 2 + 2;
     const samples: u64 = @max(ticks * 160, if (h.duration) |d| @as(u64, @intFromFloat(d * 16000 + 0.5)) else 0);
@@ -603,9 +672,13 @@ fn requestBill(h: Hints) u64 {
     const decode = 2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4;
     const assembly = (samples + max_t * 320) * 4;
     // The front end keeps the prompt ids, the units and the markup per chunk: four bytes each, twice over for the
-    // growing lists.
-    const frontend = h.chunks * (max_l + max_u) * 4 * 2;
-    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + assembly + frontend;
+    // growing lists. The chunks' own tokens sum to the text's; the description's tokens repeat in every chunk.
+    const frontend = (h.chunks * l_desc + l_text + max_u) * 4 * 2;
+    // The number reader's pass (`frontend.zig:880-905`): a Barbet forward over a sentence's prompt (as many rows as
+    // the whole text's tokens), four guard rows per integer run (at most one run per code point), and the encoded
+    // ids and offsets of that prompt.
+    const number_pass = l_text * 1536 * 4 + 4 * text * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
+    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + assembly + frontend + number_pass;
 }
 
 // ── tests ──
@@ -666,28 +739,59 @@ fn replace(a: std.mem.Allocator, s: []const u8, from: []const u8, to: []const u8
     return std.mem.concat(a, u8, &.{ s[0..at], to, s[at + from.len ..] });
 }
 
-test "tts_bluemagpie_v2 config: the vocabularies are contiguous, and a hole or a duplicate is refused" {
-    var d: Diag = .{};
-    defer d.deinit();
-    var v = try parseVocab(testing.allocator,
-        \\{"renderer":{"<silence>":1,"a":0},"timing":{"a":0,"b":1}}
-    , &d);
-    defer v.deinit();
-    try testing.expectEqual(@as(u32, 1), v.renderer.get("<silence>").?);
-    try testing.expectEqual(@as(u32, 1), v.timing.get("b").?);
-
-    try testing.expectError(error.BadConfig, parseVocab(testing.allocator,
-        \\{"renderer":{"<silence>":0,"a":0},"timing":{"a":0}}
-    , &d));
-    try testing.expectError(error.UnsupportedGeometry, parseVocab(testing.allocator,
-        \\{"renderer":{"<silence>":0},"timing":{"a":5}}
-    , &d));
-    try testing.expectError(error.BadConfig, parseVocab(testing.allocator,
-        \\{"renderer":{"a":0},"timing":{"a":0}}
-    , &d));
+/// A `vocab.json` holding the two tables of `renderer` and `timing` rows, contiguous and 0-based, `<silence>` at
+/// row 0. The other names are `r<row>` and `t<row>`: the parser reads the row from the value.
+fn vocabJson(a: std.mem.Allocator, renderer: u32, timing: u32) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "{\"renderer\":{\"<silence>\":0");
+    var i: u32 = 1;
+    while (i < renderer) : (i += 1) try out.print(a, ",\"r{d}\":{d}", .{ i, i });
+    try out.appendSlice(a, "},\"timing\":{");
+    i = 0;
+    while (i < timing) : (i += 1) try out.print(a, "{s}\"t{d}\":{d}", .{ if (i == 0) "" else ",", i, i });
+    try out.appendSlice(a, "}}");
+    return out.toOwnedSlice(a);
 }
 
-test "tts_bluemagpie_v2 config: the elasticity column is clipped, and a malformed row is refused" {
+test "tts_bluemagpie_v2 config: the vocabularies are contiguous and the reference's own two sizes" {
+    var d: Diag = .{};
+    defer d.deinit();
+    const json = try vocabJson(testing.allocator, renderer_rows, timing_rows);
+    defer testing.allocator.free(json);
+    var v = try parseVocab(testing.allocator, json, &d);
+    defer v.deinit();
+    try testing.expectEqual(@as(u32, 0), v.renderer.get("<silence>").?);
+    try testing.expectEqual(renderer_rows, v.renderer.count());
+    try testing.expectEqual(timing_rows, v.timing.count());
+
+    // A table of another size is a pack from another release: `taiwanese.zig` addresses the sandhi rows by
+    // arithmetic, so 613 renderer rows or 317 timing rows would read the wrong tensor (`vocab.json` above).
+    const short = try vocabJson(testing.allocator, renderer_rows - 1, timing_rows);
+    defer testing.allocator.free(short);
+    try testing.expectError(error.UnsupportedGeometry, parseVocab(testing.allocator, short, &d));
+    try testing.expect(std.mem.indexOf(u8, d.message, "614") != null);
+    const long = try vocabJson(testing.allocator, renderer_rows, timing_rows + 1);
+    defer testing.allocator.free(long);
+    try testing.expectError(error.UnsupportedGeometry, parseVocab(testing.allocator, long, &d));
+    try testing.expect(std.mem.indexOf(u8, d.message, "316") != null);
+
+    // Contiguity, duplicates and the silence row are still refused, at the reference's size.
+    const dup = try replace(testing.allocator, json, "\"r1\":1", "\"r1\":0");
+    defer testing.allocator.free(dup);
+    try testing.expectError(error.BadConfig, parseVocab(testing.allocator, dup, &d));
+    const hole = try replace(testing.allocator, json, "\"r1\":1", "\"r1\":4095");
+    defer testing.allocator.free(hole);
+    try testing.expectError(error.UnsupportedGeometry, parseVocab(testing.allocator, hole, &d));
+    const quiet = try replace(testing.allocator, json, "\"<silence>\":0", "\"quiet\":0");
+    defer testing.allocator.free(quiet);
+    try testing.expectError(error.BadConfig, parseVocab(testing.allocator, quiet, &d));
+    const twice = try replace(testing.allocator, json, "\"t0\":0", "\"t0\":0,\"t0\":0");
+    defer testing.allocator.free(twice);
+    try testing.expectError(error.BadConfig, parseVocab(testing.allocator, twice, &d));
+}
+
+test "tts_bluemagpie_v2 config: the elasticity column is clipped, and a row or a name twice is refused" {
     var d: Diag = .{};
     defer d.deinit();
     var e = try parseElasticity(testing.allocator, "{\"phones\":{\"a\":[1.9,0.5,2.4,10],\"b\":[1.9,0.5,0.1,10]}}", &d);
@@ -696,6 +800,8 @@ test "tts_bluemagpie_v2 config: the elasticity column is clipped, and a malforme
     try testing.expectEqual(@as(f32, 0.4), e.map.get("b").?);
     try testing.expectError(error.BadConfig, parseElasticity(testing.allocator, "{\"phones\":{\"a\":[1,2]}}", &d));
     try testing.expectError(error.MissingField, parseElasticity(testing.allocator, "{}", &d));
+    // `use_last` would let a pack state an elasticity twice and hide which one the engine uses.
+    try testing.expectError(error.BadConfig, parseElasticity(testing.allocator, "{\"phones\":{\"a\":[1.9,0.5,2.4,10],\"a\":[1.9,0.5,0.9,10]}}", &d));
 }
 
 test "tts_bluemagpie_v2 config: the simplify map must be sorted and bounded" {
@@ -709,10 +815,138 @@ test "tts_bluemagpie_v2 config: the simplify map must be sorted and bounded" {
     try testing.expectError(error.BadConfig, parseSimplify(testing.allocator, "{\"a\":1}", &d));
 }
 
-test "tts_bluemagpie_v2 config: the request bill grows with the text, the duration and the steps" {
-    const short = requestBill(.{ .text_cp = 4, .per_chunk_cp = 60, .chunks = 1 });
-    const long = requestBill(.{ .text_cp = 400, .per_chunk_cp = 60, .chunks = 14 });
-    try testing.expect(long > short);
-    const timed = requestBill(.{ .text_cp = 4, .per_chunk_cp = 60, .chunks = 1, .duration = 2.0 });
-    try testing.expect(timed > 0 and short > 0);
+/// A `PackDir` over a few named files, for the bill tests: the kit's in-memory reader, MLX-free.
+fn memPack(files: []const kit.sdk.fixture.File, mem: *kit.sdk.fixture.MemDir) abi.PackDir {
+    mem.* = .{ .files = files };
+    return mem.packDir();
+}
+
+/// `c` repeated `n` times, a test pack's file body.
+fn fill(comptime c: u8, comptime n: usize) []const u8 {
+    return comptime blk: {
+        const arr: [n]u8 = @splat(c);
+        break :blk &arr;
+    };
+}
+
+/// `s` repeated `n` times, caller frees.
+fn repeatAlloc(a: std.mem.Allocator, s: []const u8, n: usize) ![]u8 {
+    const out = try a.alloc(u8, s.len * n);
+    for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+    return out;
+}
+
+test "tts_bluemagpie_v2 config: the load bill walks every folder, so a nested table is billed" {
+    const files = [_]kit.sdk.fixture.File{
+        .{ .name = "renderer.safetensors", .bytes = fill('x', 100) },
+        .{ .name = "config.json", .bytes = minimal },
+        .{ .name = "tables/phone_stats.json", .bytes = fill('y', 10) },
+        // `pkuseg.Segmenter.load` reads `tables/pkuseg/seg/weights.bin`, three folders down; a one-level walk billed
+        // none of these (`config.zig:501-521` before this test).
+        .{ .name = "tables/pkuseg/seg/weights.bin", .bytes = fill('z', 1000) },
+        .{ .name = "tables/pkuseg/seg/dict.bin", .bytes = fill('w', 500) },
+        .{ .name = "tables/mandarin/dictionary.bin", .bytes = fill('v', 50) },
+    };
+    var mem: kit.sdk.fixture.MemDir = undefined;
+    const dir = memPack(&files, &mem);
+    var machine: abi.Machine = .{};
+    try testing.expectEqual(@as(u64, 100 + minimal.len + 10 + 1000 + 500 + 50), billLoad(&dir, &machine));
+}
+
+test "tts_bluemagpie_v2 config: a folder whose listing the reader cannot hold is refused, never billed at zero" {
+    // 700 names of 15 bytes are past the reader's 8 KiB listing bound (`walk`), and the host reads a zero bill as
+    // "this pack costs nothing" (`conformance.zig:650`): the answer is "more than the machine has".
+    var names: [700][]u8 = undefined;
+    var files: [700]kit.sdk.fixture.File = undefined;
+    for (&files, 0..) |*f, i| {
+        names[i] = try std.fmt.allocPrint(testing.allocator, "tables/x/file_{d:0>6}.bin", .{i});
+        f.* = .{ .name = names[i], .bytes = "q" };
+    }
+    defer for (names) |n| testing.allocator.free(n);
+    var mem: kit.sdk.fixture.MemDir = undefined;
+    const dir = memPack(&files, &mem);
+    var machine: abi.Machine = .{};
+    try testing.expectEqual(std.math.maxInt(u64), billLoad(&dir, &machine));
+    var total: u64 = 0;
+    try testing.expectError(error.ListingOverflow, walk(&dir, "tables/x", 0, &total));
+}
+
+test "tts_bluemagpie_v2 config: the bill's geometry is the weights' own, or the pack is refused" {
+    var d: Diag = .{};
+    defer d.deinit();
+    const geo = Geometry{ .score_width = 768, .flow_width = 1024, .latent_dim = 32, .state_dim = 1536 };
+    try checkGeometry(geo, 768, 1024, &d, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), d.message.len);
+    // `config.zig:305-310` accepts any width in 1..8192, so a config stating 1 passed the bound and under-billed
+    // every request against the weights' 768 (`plugin.zig` now refuses it at load).
+    try testing.expectError(error.UnsupportedGeometry, checkGeometry(geo, 1, 1024, &d, testing.allocator));
+    try testing.expect(std.mem.indexOf(u8, d.message, "768") != null);
+    try testing.expectError(error.UnsupportedGeometry, checkGeometry(geo, 768, 1, &d, testing.allocator));
+    try testing.expect(std.mem.indexOf(u8, d.message, "1024") != null);
+}
+
+test "tts_bluemagpie_v2 config: the request bill covers a protected span of the whole text" {
+    // `[X×990]{2.0}` with `max_chars: 1` is one 997-code-point chunk: `splitSpans` never cuts inside a protected
+    // span (`control.zig:740-756`). Sizing that chunk from `max_chars` billed L=40 and U=16 — 245,760 bytes of
+    // prompt states against the 990 phones' 6,082,560, and 196,608 bytes of unit rows against twice that — while a
+    // short `duration` keeps the timeline from hiding the shortfall.
+    const xs = try repeatAlloc(testing.allocator, "X", 990);
+    defer testing.allocator.free(xs);
+    const body = try std.fmt.allocPrint(testing.allocator, "{{\"text\":\"[{s}]{{2.0}}\",\"max_chars\":1,\"duration\":3}}", .{xs});
+    defer testing.allocator.free(body);
+    const files = [_]kit.sdk.fixture.File{.{ .name = "config.json", .bytes = minimal }};
+    var mem: kit.sdk.fixture.MemDir = undefined;
+    const dir = memPack(&files, &mem);
+    var machine: abi.Machine = .{};
+    const bill = billRequest(&dir, &machine, abi.Str.of(body));
+    try testing.expect(bill >= 990 * 1536 * 4 + 2 * 990 * 1536 * 4);
+}
+
+test "tts_bluemagpie_v2 config: the worst request the caps allow is billed to the formulas" {
+    // The caps' maxima: 1000 code points of text wrapping one Tâi-lô attribute, a 200-code-point description,
+    // `max_chars: 1` (the most chunks) and `duration: 300` (the longest timeline).
+    const head = "[";
+    const tail = "]{台羅:";
+    const tl = try repeatAlloc(testing.allocator, "tshiang8 ", 11);
+    defer testing.allocator.free(tl);
+    const han = try repeatAlloc(testing.allocator, "台", 894);
+    defer testing.allocator.free(han);
+    const text = try std.mem.concat(testing.allocator, u8, &.{ head, han, tail, tl, "}" });
+    defer testing.allocator.free(text);
+    try testing.expectEqual(@as(usize, 1000), try std.unicode.utf8CountCodepoints(text));
+    const desc = try repeatAlloc(testing.allocator, "低", 200);
+    defer testing.allocator.free(desc);
+    const body = try std.fmt.allocPrint(testing.allocator, "{{\"text\":\"{s}\",\"description\":\"{s}\",\"max_chars\":1,\"duration\":300}}", .{ text, desc });
+    defer testing.allocator.free(body);
+
+    const files = [_]kit.sdk.fixture.File{.{ .name = "config.json", .bytes = minimal }};
+    var mem: kit.sdk.fixture.MemDir = undefined;
+    const dir = memPack(&files, &mem);
+    var machine: abi.Machine = .{};
+    const bill = billRequest(&dir, &machine, abi.Str.of(body));
+
+    // The formulas of `requestBill`, in bytes, with this body's numbers: the longest chunk is all 1000 code points,
+    // its prompt is 5 tokens per code point (`barbet_plan.renderPrompt`'s template adds four special tokens) plus
+    // the description's 4 per code point, its units 8 per code point, and 2001 chunks of one code point each.
+    const cp: u64 = 1000;
+    const l_text: u64 = 5 * cp + 32;
+    const l_desc: u64 = 4 * 200 + 8;
+    const max_l: u64 = l_text + l_desc;
+    const max_u: u64 = 8 * cp + 8;
+    const max_t: u64 = 30000 / 2 + 2;
+    const samples: u64 = 300 * 16000;
+    const chunks: u64 = 2 * cp + 1;
+    const expected = max_l * 1536 * 4 +
+        2 * max_u * 1536 * 4 +
+        4 * max_t * 768 * 4 +
+        6 * max_t * 32 * 4 +
+        2 * max_t * 1024 * 4 +
+        2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4 +
+        (samples + max_t * 320) * 4 +
+        (chunks * l_desc + l_text + max_u) * 4 * 2 +
+        l_text * 1536 * 4 + 4 * cp * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
+    try testing.expectEqual(expected, bill);
+    // The parts the caps do not bound: the number reader's pass over the sentence (its Barbet forward is a whole
+    // prompt) and the description's tokens in each of the 2001 chunks.
+    try testing.expect(bill >= l_text * 1536 * 4 and bill >= chunks * l_desc * 4);
 }
