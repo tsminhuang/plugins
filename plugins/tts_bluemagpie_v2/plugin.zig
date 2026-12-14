@@ -87,6 +87,9 @@ const Engine = struct {
     tl: taiwanese.Frontend,
     g2p: g2p_zh.Table,
     render: engine.Engine,
+    /// The pack the host handed `load`, valid for the engine's lifetime (`abi/media.zig:107`): the request bill reads
+    /// the pack's own widths through it, and `step` refuses against it without trusting the request body.
+    dir: *const abi.PackDir,
 
     /// The body's scratch (`request.Body.text` points into it) and the last request's WAV, valid until the next step.
     scratch: []u8,
@@ -387,32 +390,6 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
     errdefer a.free(vowels);
 
     const stream = ops.Stream{ .ctx = ctx.stream.ctx };
-    var render = engine.Engine.init(a, stream, .{
-        .renderer = &renderer,
-        .timing = &timing_w,
-        .watermark = &watermark_w,
-        .prior = &prior_w,
-        .barbet = &barbet_w,
-    }, .{
-        .timing_heads = cfg.timing_heads,
-        .decode_centered_past = cfg.decode_centered_past,
-        .anchor = cfg.anchor,
-    }, .{
-        .renderer = &vocab.renderer,
-        .timing = &vocab.timing,
-        .elasticity = &el.map,
-    }) catch |err| {
-        log.err("[tts_bluemagpie_v2] pack: the render stack: {s}", .{@errorName(err)});
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;
-    };
-    errdefer render.deinit();
-
-    // `geometry` sizes `billRequest` and the weights state the same widths: a config that disagrees bills a lower
-    // bound than the render allocates, so it is refused here, by name (`config.zig:checkGeometry`).
-    config.checkGeometry(cfg.geometry, @intCast(render.stack.width()), @intCast(render.flow_geo.width), &diag, a) catch |err| {
-        log.err("[tts_bluemagpie_v2] pack: {s} ({s})", .{ diag.message, @errorName(err) });
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.GeometryMismatch;
-    };
 
     const fbank = voice.Fbank.init(80) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: the fbank: {s}", .{@errorName(err)});
@@ -423,6 +400,8 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
     errdefer a.free(scratch);
 
     const e = try a.create(Engine);
+    // A refusal from here on destroys the struct; the maps' own `errdefer`s free them, as before.
+    errdefer a.destroy(e);
     e.* = .{
         .a = a,
         .stream = stream,
@@ -448,9 +427,38 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
         .lex = lex,
         .tl = tl,
         .g2p = g2p,
-        .render = render,
+        .render = undefined,
+        .dir = ctx.dir,
         .scratch = scratch,
         .wav = .empty,
+    };
+    // The stack keeps pointers, so it is built from the heap engine's own fields, never from this frame's locals: a
+    // ReleaseFast build read a dead `Weights` here and reported `barbet: the pack has no model.embed_tokens.weight`
+    // (`plugin.zig:390-396` before this change; `abi/media.zig:107` keeps `dir` alive for the engine's lifetime).
+    e.render = engine.Engine.init(a, stream, .{
+        .renderer = &e.renderer,
+        .timing = &e.timing,
+        .watermark = &e.watermark,
+        .prior = &e.prior,
+        .barbet = &e.barbet_w,
+    }, .{
+        .timing_heads = e.cfg.timing_heads,
+        .decode_centered_past = e.cfg.decode_centered_past,
+        .anchor = e.cfg.anchor,
+    }, .{
+        .renderer = &e.vocab.renderer,
+        .timing = &e.vocab.timing,
+        .elasticity = &e.elasticity.map,
+    }) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: the render stack: {s}", .{@errorName(err)});
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;
+    };
+    errdefer e.render.deinit();
+    // `geometry` sizes `billRequest` and the weights state the same widths: a config that disagrees bills a lower
+    // bound than the render allocates, so it is refused here, by name (`config.zig:checkGeometry`).
+    config.checkGeometry(e.cfg.geometry, @intCast(e.render.stack.width()), @intCast(e.render.flow_geo.width), &diag, a) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: {s} ({s})", .{ diag.message, @errorName(err) });
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.GeometryMismatch;
     };
     log.info("[tts_bluemagpie_v2] loaded: {d} renderer rows, {d} timing rows, {d} vowels", .{ vocab.renderer.count(), vocab.timing.count(), vowels.len });
     return e;
@@ -854,4 +862,26 @@ test "tts_bluemagpie_v2 plugin: a load refused after the weights are mapped free
     // The three failures latched three MLX errors; leave none behind for the tests after this one.
     var msg: [512]u8 = undefined;
     while (kit.mlx.takeError(&msg)) |_| {}
+}
+
+test "tts_bluemagpie_v2 plugin: the render stack points into the engine, never into the load's frame" {
+    // A ReleaseFast build read a dead `Weights` from `loadPack`'s frame after it returned: `barbet: the pack has no
+    // model.embed_tokens.weight`, `missing decoder.blocks50.0.pw2.weight (map 320655320)`. Debug survived on luck, so
+    // the structure is asserted instead: every map pointer the stack holds lies inside the `Engine` it belongs to.
+    const env = std.c.getenv("BLUEMAGPIE_V2_PACK") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const root = std.mem.span(env);
+    var fs = FsDir{ .root = root };
+    const dir = fs.packDir();
+    var ctx = abi.LoadCtx{ .model_dir = abi.Str.of(root), .dir = &dir };
+    kit.mlx.installErrorHandler();
+    const e = try loadPack(a, &ctx);
+    defer unload(e);
+    // The four pointers the engine keeps: the text encoder's map, the timing map the model reads, and the three
+    // tables. Each one was a local's address before the change, so each assertion fails on the old shape.
+    try testing.expectEqual(@intFromPtr(&e.barbet_w), @intFromPtr(e.render.barbet.?.w));
+    try testing.expectEqual(@intFromPtr(&e.timing), @intFromPtr(e.render.timing_weights));
+    try testing.expectEqual(@intFromPtr(&e.vocab.renderer), @intFromPtr(e.render.renderer_vocab));
+    try testing.expectEqual(@intFromPtr(&e.vocab.timing), @intFromPtr(e.render.timing_vocab));
+    try testing.expectEqual(@intFromPtr(&e.elasticity.map), @intFromPtr(e.render.elasticity));
 }
