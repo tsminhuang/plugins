@@ -1,0 +1,42 @@
+//! Builds this plugin with the mlx-serve plugin kit: `zig build` writes zig-out/lib/libtts_bluemagpie_v2.dylib,
+//! `zig build test` runs its MLX-free tests with no model; `zig build live-test-bin` writes zig-out/bin/live-test,
+//! the tests that need the device and a fixture (each skips unless its env var is set); `mlx-serve plugin check`
+//! runs the conformance suite on the dylib.
+
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const lib = @import("mlx_serve_kit").plugin(b, .{ .name = "tts_bluemagpie_v2" });
+    const root = lib.root_module.import_table.get("plugin").?;
+
+    const mlx_free = b.step("mlx-free-test", "The kit's MLX-free tests plus the plugin root's own");
+    mlx_free.dependOn(&b.top_level_steps.get("test").?.step);
+
+    const live_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "mlx_serve", .module = root.import_table.get("mlx_serve").? },
+        .{ .name = "mlx_c", .module = root.import_table.get("mlx_c").? },
+    };
+    const live_root = b.createModule(.{
+        .root_source_file = b.path("tests/live.zig"),
+        .target = root.resolved_target.?,
+        .optimize = root.optimize,
+        .link_libc = true,
+        .imports = live_imports,
+    });
+    const live = b.addTest(.{ .name = "live-test", .root_module = live_root, .filters = &live_filters });
+    const frameworks = b.option([]const u8, "mlx-frameworks", "The folder holding libmlxc.dylib and libmlx.dylib") orelse
+        "/Applications/MLX-Serve.app/Contents/Frameworks";
+    live_root.addLibraryPath(.{ .cwd_relative = frameworks });
+    live_root.linkSystemLibrary("mlxc", .{});
+    live_root.addRPath(.{ .cwd_relative = frameworks });
+    for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| live_root.linkFramework(fw, .{});
+    const run_live = b.addRunArtifact(live);
+    run_live.has_side_effects = true;
+    run_live.setCwd(b.path("."));
+    b.step("live-test", "The tests that need the device or a pack (skipped unless their env vars are set)")
+        .dependOn(&run_live.step);
+    const bin = b.step("live-test-bin", "Only build the live tests, to zig-out/bin/live-test");
+    bin.dependOn(&b.addInstallArtifact(live, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
+}
+
+const live_filters = [_][]const u8{"tts_bluemagpie_v2 "};
