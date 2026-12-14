@@ -1,7 +1,6 @@
 //! Builds this plugin with the mlx-serve plugin kit: `zig build` writes zig-out/lib/libtts_bluemagpie_v2.dylib,
 //! `zig build test` runs its MLX-free tests with no model; `zig build live-test-bin` writes zig-out/bin/live-test,
 //! the tests that need the device and a fixture (each skips unless its env var is set); `mlx-serve plugin check`
-//! the tests that need the device and a fixture (each skips unless its env var is set); `mlx-serve plugin check`
 //! runs the conformance suite on the dylib. The live tests are rooted at live_tests.zig, which imports the files
 //! whose live tests run.
 
@@ -19,8 +18,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mlx_c", .module = root.import_table.get("mlx_c").? },
     };
     const live_root = b.createModule(.{
-        .root_source_file = b.path("tests/live.zig"),
         .root_source_file = b.path("live_tests.zig"),
+        .target = root.resolved_target.?,
         .optimize = root.optimize,
         .link_libc = true,
         .imports = live_imports,
