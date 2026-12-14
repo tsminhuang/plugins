@@ -361,7 +361,10 @@ def build(bundle: Path, barbet: Path, out: Path) -> dict:
         "g2p_head": True,
         "tables": {"pkuseg": "tables/pkuseg", "mandarin": "tables/mandarin", "english": "tables/english",
                    "taiwanese": "tables/taiwanese", "g2p_zh": "tables/g2p_zh",
-                   "phone_stats": "tables/phone_stats.json"},
+                   "phone_stats": "tables/phone_stats.json",
+                   # A renderer with `flow.rec_in.*` is rendered with `REC = 'pristine'` (`engine.py:94,198`); the
+                   # table is that condition, written by `tools/pack_rec.py`.
+                   **({"rec": "tables/rec"} if "flow.rec_mean" in renderer else {})},
         "voice": {"prior_guidance": 2.0, "prior_temperature": 0.6},
     }
     if anchor:

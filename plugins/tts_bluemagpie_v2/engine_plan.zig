@@ -44,6 +44,27 @@ pub fn tempoCal(timing_flow: bool) f64 {
     return if (timing_flow) TEMPO_CAL * (1.0 - t * t) else TEMPO_CAL;
 }
 
+// ── the recording condition (`engine.py:94,254-266`) ──
+
+/// `REC_COLS` (`renderer-v6/model_v6.py:25-27`): the recording, the delivery and the three optional columns, in the
+/// order `flow.rec_mean`/`flow.rec_sd` index them.
+pub const rec_cols = 17;
+pub const rec_columns = [rec_cols][]const u8{
+    "utmos",  "sig",   "bak",      "ovrl",     "floor",   "b4_8", "b6_8",
+    "f0_med", "f0_sd", "f0_final", "f0_slope", "peak_sd", "e_sd", "hnr",
+    "bgm",    "happy", "angry",
+};
+
+/// `Engine.set_rec`'s tensor and mask (`engine.py:254-266`) as `renderer-v6/model_v6.py:42-46` reads them: raw column
+/// values and `isfinite` as 0/1, a false column carrying the 0.0 `nan_to_num` writes for an unspecified one.
+pub const Rec = struct {
+    values: [rec_cols]f32,
+    mask: [rec_cols]f32,
+};
+
+/// The reference's default preset name (`engine.py:94`): the one condition the pack's table may state.
+pub const rec_preset = "pristine";
+
 // ── the seeded stream ──
 
 /// PCG64, XSL RR 128/64 — the stream `numpy.random.PCG64` names. `init` seeds it from one 64-bit word the way a

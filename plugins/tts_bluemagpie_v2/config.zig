@@ -19,7 +19,7 @@
 //!   campplus.safetensors  the CAM++ speaker encoder (ONNX initializers, unchanged names) and its `.json` sidecar
 //!                         (the geometry the weights no longer state; `tools/onnx_to_safetensors.py`)
 //!
-//! and the six tables under `tables/` this file names, each a folder a module reads whole (except `phone_stats.json`):
+//! and the tables under `tables/` this file names, each a folder a module reads whole (except `phone_stats.json`):
 //!
 //!   pkuseg/       `meta.json` and the `seg/`, `postag/`, `unicode/` and `hanzi/` boards (`pkuseg.zig:624-676`)
 //!   mandarin/     `dictionary.bin`, `pinyin.bin`, `stats.bin`, `memo.bin`, `unicode.bin`, `zhuyin.bin`,
@@ -28,6 +28,9 @@
 //!   taiwanese/    `zh2tw.bin`, `han2tl.bin`, `tl_words.bin` and `kautian.ods` (`taiwanese.zig:988-997`)
 //!   g2p_zh/       the G2P tables (`g2p_zh.Table.load`)
 //!   phone_stats.json  the per-phone elasticity column (`prosody.py:48-50`, `engine.py:207`)
+//!   rec/          `condition.json`: the release's recording condition, `Engine.set_rec('pristine')` over the 17
+//!                 `REC_COLS` (`renderer-v5/engine.py:94,254-266`; `tools/pack_rec.py`), present exactly when the
+//!                 renderer carries `flow.rec_in.*`
 //!
 //! A file no module opens is carried for provenance and never named here: `tables/taiwanese/tailo_syllables.json`,
 //! `tables/taiwanese/tl_logdur.json`, every folder's `PROVENANCE.json`, and the tempo statistics (`logdur_v7.json`),
@@ -55,7 +58,7 @@
 //!   "g2p_head": true,
 //!   "tables": {"pkuseg": "tables/pkuseg", "mandarin": "tables/mandarin", "english": "tables/english",
 //!              "taiwanese": "tables/taiwanese", "g2p_zh": "tables/g2p_zh",
-//!              "phone_stats": "tables/phone_stats.json"},
+//!              "phone_stats": "tables/phone_stats.json", "rec": "tables/rec"},
 //!   "voice": {"prior_guidance": 2.0, "prior_temperature": 0.6}
 //! }
 //! ```
@@ -66,7 +69,10 @@
 //! attention head count (a `nn.TransformerEncoderLayer` does not store it, `engine.zig` takes it). `anchor` must be
 //! false: the released renderer is trained without word anchors, and the anchored layout is not ported.
 //! `english`/`split_words`/`number_head`/`g2p_head` say which optional parts the pack carries; the plugin refuses a
-//! request that needs an absent part by name. `voice.prior_guidance`/`prior_temperature` must be the reference's
+//! request that needs an absent part by name. `tables.rec` is optional: a renderer with `flow.rec_in.*` is always
+//! rendered under the reference's default `REC = 'pristine'` (it is an engine option there, not a request field), so
+//! a pack with the input and no table is refused by name, and a table on a v4d renderer too (`engine.py:94,198`).
+//! `voice.prior_guidance`/`prior_temperature` must be the reference's
 //! `PRIOR_GUIDANCE`/`PRIOR_TEMPERATURE` (`engine.py:103`), which `engine.zig` pins; a pack that states another
 //! value is refused rather than silently rendered differently.
 //!
@@ -144,6 +150,9 @@ pub const Tables = struct {
     taiwanese: []const u8,
     g2p_zh: []const u8,
     phone_stats: []const u8,
+    /// A pack whose renderer carries `flow.rec_in.*` must name the recording condition's table here
+    /// (`renderer-v5/engine.py:94,198`); a v4d renderer has none and leaves it out.
+    rec: ?[]const u8 = null,
 };
 
 pub const Config = struct {
@@ -332,6 +341,7 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!Co
             .taiwanese = try str(diag, a, t, "taiwanese"),
             .g2p_zh = try str(diag, a, t, "g2p_zh"),
             .phone_stats = try str(diag, a, t, "phone_stats"),
+            .rec = if (value(t, "rec") != null) try str(diag, a, t, "rec") else null,
         },
         .voices = .{
             .prior_guidance = try float(diag, a, v, "prior_guidance", 0.1, 10),
@@ -516,6 +526,82 @@ pub fn parseSimplify(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!
         if (i != 0 and pairs[i - 1][0] >= dst[0]) return fail(diag, a, error.BadConfig, "simplify.json is not sorted by the traditional codepoint", .{});
     }
     return .{ .arena = arena, .pairs = pairs };
+}
+
+// ── tables/rec: the recording condition ──
+
+/// `condition.json` (`tools/pack_rec.py`): the recording condition `Engine.set_rec('pristine')` builds
+/// (`renderer-v5/engine.py:94,254-266`), as `renderer-v6/model_v6.py:42-46` reads it. `flow.rec_mean` indexes the
+/// reference's 17 `REC_COLS` (`model_v6.py:25-27`), so the parse pins the names and their order; a column the mask
+/// leaves false carries the 0.0 `set_rec` writes there, never another value.
+pub fn parseRec(a: std.mem.Allocator, json: []const u8, diag: *Diag) Error!plan.Rec {
+    resetDiag(diag);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.DuplicateField => return fail(diag, a, error.BadConfig, "condition.json names a field twice", .{}),
+        else => return fail(diag, a, error.BadConfig, "condition.json does not parse", .{}),
+    };
+    if (root != .object) return fail(diag, a, error.BadConfig, "condition.json must be an object", .{});
+    const o = root.object;
+    const preset = o.get("preset") orelse return fail(diag, a, error.MissingField, "condition.json has no preset", .{});
+    if (preset != .string or preset.string.len == 0 or preset.string.len > 64)
+        return fail(diag, a, error.BadConfig, "condition.json's preset must be a name of 1..64 bytes", .{});
+    // The release renders with `REC = 'pristine'` (`engine.py:94`); a table of another preset would render the pack
+    // differently from the reference this port was proved against.
+    if (!std.mem.eql(u8, preset.string, plan.rec_preset))
+        return fail(diag, a, error.UnsupportedValue, "condition.json's preset is {s}; the release's default is {s} (engine.py:94)", .{ preset.string, plan.rec_preset });
+    const cols = o.get("columns") orelse return fail(diag, a, error.MissingField, "condition.json has no columns", .{});
+    if (cols != .array or cols.array.items.len != plan.rec_cols)
+        return fail(diag, a, error.UnsupportedGeometry, "condition.json's columns must be the reference's {d}", .{plan.rec_cols});
+    for (cols.array.items, plan.rec_columns, 0..) |item, want, i| {
+        if (item != .string or !std.mem.eql(u8, item.string, want))
+            return fail(diag, a, error.BadConfig, "condition.json column {d} must be {s} (model_v6.py:25-27)", .{ i, want });
+    }
+    const vals = o.get("values") orelse return fail(diag, a, error.MissingField, "condition.json has no values", .{});
+    const masks = o.get("mask") orelse return fail(diag, a, error.MissingField, "condition.json has no mask", .{});
+    if (vals != .array or vals.array.items.len != plan.rec_cols or masks != .array or masks.array.items.len != plan.rec_cols)
+        return fail(diag, a, error.UnsupportedGeometry, "condition.json's values and mask must be {d} numbers each", .{plan.rec_cols});
+    var out: plan.Rec = .{ .values = undefined, .mask = undefined };
+    var specified: u32 = 0;
+    for (masks.array.items, 0..) |item, i| {
+        const m: f64 = switch (item) {
+            .integer => |x| @floatFromInt(x),
+            .float => |x| x,
+            else => return fail(diag, a, error.BadConfig, "condition.json's mask of {s} must be 0 or 1", .{plan.rec_columns[i]}),
+        };
+        if (m != 0 and m != 1) return fail(diag, a, error.BadConfig, "condition.json's mask of {s} must be 0 or 1", .{plan.rec_columns[i]});
+        out.mask[i] = @floatCast(m);
+        specified += @intFromFloat(m);
+    }
+    if (specified == 0) return fail(diag, a, error.UnsupportedValue, "condition.json's mask specifies no column: the flow would add nothing (model_v6.py:45)", .{});
+    for (vals.array.items, 0..) |item, i| {
+        const v: f64 = switch (item) {
+            .integer => |x| @floatFromInt(x),
+            .float => |x| x,
+            else => return fail(diag, a, error.BadConfig, "condition.json's value of {s} must be a number", .{plan.rec_columns[i]}),
+        };
+        if (!std.math.isFinite(v) or @abs(v) > 1e4)
+            return fail(diag, a, error.UnsupportedGeometry, "condition.json's value of {s} is not finite or past the reference's scale", .{plan.rec_columns[i]});
+        // `set_rec` writes 0.0 where the mask is false (`model_v6.py:44`); another value would be a table that does
+        // not state the vector the reference builds, even though the gate would hide it.
+        if (out.mask[i] == 0 and v != 0) return fail(diag, a, error.UnsupportedValue, "condition.json sets {s} to {d} while its mask is 0; set_rec writes 0.0 for an unspecified column", .{ plan.rec_columns[i], v });
+        out.values[i] = @floatCast(v);
+    }
+    return out;
+}
+
+/// `tables/<rec>/condition.json` through the pack's own reader. The table the converter writes is about 0.6 KiB; 4 KiB
+/// is the bound a crafted one must stay inside.
+pub fn loadRec(a: std.mem.Allocator, dir: *const abi.PackDir, path: []const u8, diag: *Diag) Error!plan.Rec {
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = std.fmt.bufPrint(&pbuf, "{s}/condition.json", .{path}) catch return fail(diag, a, error.BadPath, "the recording table's path is too long", .{});
+    var buf: [4 << 10]u8 = undefined;
+    var why: abi.Verdict = .{};
+    const body = dir.readFile(file, &buf, &why) orelse return fail(diag, a, error.BadConfig, "{s} does not read ({s})", .{ file, @tagName(why.code) });
+    return parseRec(a, body, diag);
 }
 
 // ── caps and the bills ──
@@ -747,6 +833,13 @@ test "tts_bluemagpie_v2 config: the pack's fields parse, and every out-of-bound 
     try testing.expectEqual(@as(u32, 768), cfg.geometry.score_width);
     try testing.expectEqual(@as(u32, 4), cfg.timing_heads);
     try testing.expect(cfg.english and cfg.number_head and !cfg.anchor);
+    // The recording table is optional: absent, the pack is a v4d (`engine.py:198`); named, it is checked like a path.
+    try testing.expectEqual(@as(?[]const u8, null), cfg.tables.rec);
+    const with_rec = try replace(testing.allocator, minimal, "\"phone_stats\":\"tables/phone_stats.json\"", "\"phone_stats\":\"tables/phone_stats.json\",\"rec\":\"tables/rec\"");
+    defer testing.allocator.free(with_rec);
+    var rc = try parseConfig(testing.allocator, with_rec, &d);
+    defer rc.deinit();
+    try testing.expectEqualStrings("tables/rec", rc.tables.rec.?);
 
     const cases = [_]struct { from: []const u8, to: []const u8, err: Error }{
         .{ .from = "\"score_width\":768", .to = "\"score_width\":0", .err = error.UnsupportedGeometry },
@@ -757,6 +850,8 @@ test "tts_bluemagpie_v2 config: the pack's fields parse, and every out-of-bound 
         .{ .from = "\"english\":true", .to = "\"english\":1", .err = error.BadConfig },
         .{ .from = "\"renderer\":\"renderer.safetensors\"", .to = "\"renderer\":\"../x\"", .err = error.BadPath },
         .{ .from = "\"prior_guidance\":2.0", .to = "\"prior_guidance\":3.0", .err = error.UnsupportedValue },
+        .{ .from = "\"phone_stats\":\"tables/phone_stats.json\"", .to = "\"phone_stats\":\"tables/phone_stats.json\",\"rec\":\"../rec\"", .err = error.BadPath },
+        .{ .from = "\"phone_stats\":\"tables/phone_stats.json\"", .to = "\"phone_stats\":\"tables/phone_stats.json\",\"rec\":1", .err = error.BadConfig },
     };
     for (cases) |case| {
         const json = try replace(testing.allocator, minimal, case.from, case.to);
@@ -854,6 +949,69 @@ test "tts_bluemagpie_v2 config: the simplify map must be sorted and bounded" {
     try testing.expectError(error.BadConfig, parseSimplify(testing.allocator, "{\"a\":1}", &d));
 }
 
+/// The release's `pristine` vector as `tools/pack_rec.py` writes it: `Engine.set_rec('pristine')` over the 17
+/// `REC_COLS`, the columns it does not name at NaN -> 0.0 with mask 0 (`engine.py:94,254-266`).
+const rec_json =
+    \\{"preset":"pristine",
+    \\ "columns":["utmos","sig","bak","ovrl","floor","b4_8","b6_8","f0_med","f0_sd","f0_final","f0_slope",
+    \\            "peak_sd","e_sd","hnr","bgm","happy","angry"],
+    \\ "values":[3.9,3.75,4.25,3.55,-60,-18.6,-24.694,0,0,0,0,0,0,0,0,0,0],
+    \\ "mask":[1,1,1,1,1,1,1,0,0,0,0,0,0,0,1,0,0]}
+;
+
+test "tts_bluemagpie_v2 config: the recording condition is the release's pristine vector or a named refusal" {
+    var d: Diag = .{};
+    defer d.deinit();
+    const r = try parseRec(testing.allocator, rec_json, &d);
+    try testing.expectEqual(@as(f32, 3.9), r.values[0]);
+    try testing.expectEqual(@as(f32, -60.0), r.values[4]);
+    try testing.expectEqual(@as(f32, 0.0), r.values[7]);
+    // `pristine` names the recording columns (utmos..b6_8) and `bgm` (index 14); the delivery and the two emotions
+    // are unspecified (`engine.py:94`, `tables/rec_presets.json`).
+    try testing.expectEqual(@as(f32, 0.0), r.mask[7]);
+    try testing.expectEqual(@as(f32, 1.0), r.mask[14]);
+
+    const cases = [_]struct { from: []const u8, to: []const u8, err: Error }{
+        .{ .from = "\"preset\":\"pristine\"", .to = "\"preset\":\"studio\"", .err = error.UnsupportedValue },
+        .{ .from = "\"sig\",\"bak\"", .to = "\"bak\",\"sig\"", .err = error.BadConfig },
+        .{ .from = ",\"angry\"]", .to = "]", .err = error.UnsupportedGeometry },
+        .{ .from = "\"mask\":[1,1", .to = "\"mask\":[2,1", .err = error.BadConfig },
+        .{ .from = "\"values\":[3.9,3.75,4.25,3.55,-60,-18.6,-24.694,0,", .to = "\"values\":[3.9,3.75,4.25,3.55,-60,-18.6,-24.694,0.5,", .err = error.UnsupportedValue },
+        .{ .from = "\"mask\":[1,1,1,1,1,1,1,0,0,0,0,0,0,0,1,0,0]", .to = "\"mask\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]", .err = error.UnsupportedValue },
+        .{ .from = "\"values\":", .to = "\"valx\":", .err = error.MissingField },
+    };
+    for (cases) |case| {
+        const json = try replace(testing.allocator, rec_json, case.from, case.to);
+        defer testing.allocator.free(json);
+        d.deinit();
+        try testing.expectError(case.err, parseRec(testing.allocator, json, &d));
+        try testing.expect(d.message.len != 0);
+    }
+}
+
+test "tts_bluemagpie_v2 config: the recording table is read through the pack's reader, and past 4 KiB is refused" {
+    const files = [_]kit.sdk.fixture.File{
+        .{ .name = "tables/rec/condition.json", .bytes = rec_json },
+    };
+    var mem: kit.sdk.fixture.MemDir = undefined;
+    const dir = memPack(&files, &mem);
+    var d: Diag = .{};
+    defer d.deinit();
+    const r = try loadRec(testing.allocator, &dir, "tables/rec", &d);
+    try testing.expectEqual(@as(f32, 3.75), r.values[1]);
+    try testing.expectError(error.BadConfig, loadRec(testing.allocator, &dir, "tables/none", &d));
+    try testing.expect(std.mem.indexOf(u8, d.message, "does not read") != null);
+
+    const big = try testing.allocator.alloc(u8, 5 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    const grown = [_]kit.sdk.fixture.File{.{ .name = "tables/rec/condition.json", .bytes = big }};
+    var mem2: kit.sdk.fixture.MemDir = undefined;
+    const dir2 = memPack(&grown, &mem2);
+    try testing.expectError(error.BadConfig, loadRec(testing.allocator, &dir2, "tables/rec", &d));
+    try testing.expect(std.mem.indexOf(u8, d.message, "too_large") != null);
+}
+
 /// A `PackDir` over a few named files, for the bill tests: the kit's in-memory reader, MLX-free.
 fn memPack(files: []const kit.sdk.fixture.File, mem: *kit.sdk.fixture.MemDir) abi.PackDir {
     mem.* = .{ .files = files };
@@ -885,11 +1043,12 @@ test "tts_bluemagpie_v2 config: the load bill walks every folder, so a nested ta
         .{ .name = "tables/pkuseg/seg/weights.bin", .bytes = fill('z', 1000) },
         .{ .name = "tables/pkuseg/seg/dict.bin", .bytes = fill('w', 500) },
         .{ .name = "tables/mandarin/dictionary.bin", .bytes = fill('v', 50) },
+        .{ .name = "tables/rec/condition.json", .bytes = fill('r', 700) },
     };
     var mem: kit.sdk.fixture.MemDir = undefined;
     const dir = memPack(&files, &mem);
     var machine: abi.Machine = .{};
-    try testing.expectEqual(@as(u64, 100 + minimal.len + 10 + 1000 + 500 + 50) + structures, billLoad(&dir, &machine));
+    try testing.expectEqual(@as(u64, 100 + minimal.len + 10 + 1000 + 500 + 50 + 700) + structures, billLoad(&dir, &machine));
 }
 
 test "tts_bluemagpie_v2 config: a folder whose listing the reader cannot hold is refused, never billed at zero" {
