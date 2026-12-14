@@ -414,7 +414,8 @@ fn prepareChunk(
             return error.BadTokens;
         },
     };
-    defer assembly.deinit();
+    // The chunk keeps `units`, which came out of the request arena: only a failed return hands them back.
+    errdefer assembly.deinit();
     for (assembly.units) |*u| u.token += shift_tok;
 
     // ── the markup in the engine's byte offsets (`engine.py:744-751`) ──
