@@ -445,7 +445,10 @@ def prepare_cases(ref, run: Path, mods, sil) -> list:
                                   char_a=char_of[k][0], char_b=char_of[k][1]))
             seg = segs[c["seg"]]
             recs.append(dict(text=c["text"], prompt_ids=[int(x) for x in cap["ids"]], shift=int(cap["shift_tok"]),
-                             prefix_token=int(cap["prefix_token"]),
+                             # The front end numbers its words against the user-only prompt (`frontend_cs.py:59-62`);
+                             # `_prepare` moves them past the description block (`engine.py:695`, `shift_tok`) and the
+                             # leading silence too (`:771`), so the recorded number is in the engine prompt's coordinates.
+                             prefix_token=int(cap["prefix_token"]) + int(cap["shift_tok"]),
                              lm_text=cap["lm_text"], units=units, spans=spans, pauses=pauses,
                              lead=c["ctl"].get("lead"), first=bool(c["first"]), start=seg["start"]))
         out.append(dict(text=text, description=desc, rate=1.0, max_chars=max_chars, chunks=recs))

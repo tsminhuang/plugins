@@ -1357,29 +1357,9 @@ test "tts_bluemagpie_v2 frontend: the reference's 183 chunks, field by field, an
         try eqlCsv(fields[5], c.prompt_ids);
         try testing.expectEqual(try std.fmt.parseInt(u32, fields[6], 10), c.shift);
         // The chunk's leading silence goes to the token before the first word (`engine.py:771` with
-        // `f['prefix_token']`), and the front end's own prefix is `min(word token) - 1` (`engine.py:587`). Both the
-        // words' tokens and that answer come from the front-end tokenizer, whose numbering the recorded prompt does
-        // not always share (§ the token partition above); so the check is that this chunk's prefix is the token
-        // before its first word, and the recorded prefix is checked for self-consistency with its own words.
-        var first_tok: ?u32 = null;
-        {
-            var uit = std.mem.splitScalar(u8, fields[13], ';');
-            while (uit.next()) |u| {
-                if (u.len == 0) continue;
-                var uf = std.mem.splitScalar(u8, u, 0x1f);
-                _ = uf.next() orelse continue;
-                _ = uf.next() orelse continue;
-                const t = try std.fmt.parseInt(u32, uf.next() orelse continue, 10);
-                if (first_tok == null or t < first_tok.?) first_tok = t;
-            }
-        }
-        if (first_tok) |t| {
-            _ = fields[7];
-            if (c.units.len != 0 and c.prefix_token >= first_tok.?) {
-                std.debug.print("prefix {d} is not before the first word token {d}: case {s} chunk {s}\n", .{ c.prefix_token, t, body.text, c.text });
-                return error.TestUnexpectedResult;
-            }
-        } else try testing.expectEqual(try std.fmt.parseInt(u32, fields[7], 10), c.prefix_token);
+        // `f['prefix_token']`); the generator records it in the engine prompt's coordinates (`+ shift_tok`), as the
+        // words' tokens are (`:715`), so it is compared number for number.
+        try testing.expectEqual(try std.fmt.parseInt(u32, fields[7], 10), c.prefix_token);
         try eqlUnits(fields[13], c.units, &want_units, body.text);
         if (fields[8].len != 0 and c.spans.len == 0) std.debug.print("case {s} chunk {s}: recorded spans {s}\n", .{ body.text, c.text, fields[8] });
         try eqlSpans(fields[8], c.spans);
@@ -1482,11 +1462,10 @@ fn eqlUnits(want: []const u8, got: []const plan.Unit, scratch: *std.ArrayList(Wa
             std.debug.print("unit {d} of {s}: recorded {s}/{s} plugin {s}/{s}\n", .{ i, text, x.symbol, x.timing, u.symbol, u.timing });
         try testing.expectEqualStrings(x.symbol, u.symbol);
         try testing.expectEqualStrings(x.timing, u.timing);
-        // The token numbers are the front end's own tokenizer (`frontend.py:164`); the engine's prompt ids are the
-        // ones the states are built from (`engine.py:693-695`) and only their lengths are asserted equal there. So
-        // what is compared is the partition the timing model reads: two units share a token exactly when they share
-        // a word, and a word's last unit says so.
-        if (i > 0) try testing.expectEqual(x.token == scratch.items[i - 1].token, u.token == got[i - 1].token);
+        // The front end numbers a word by the last character's token in the user-only prompt; `_prepare` moves it
+        // past the description block (`engine.py:695`, `shift_tok`) and the generator records it shifted, so this is
+        // the index `hs[tk]` takes (`:773`).
+        try testing.expectEqual(x.token, u.token);
         try testing.expectEqual(x.word_end, u.word_end);
         try testing.expectEqual(x.a, u.char_a);
         try testing.expectEqual(x.b, u.char_b);
