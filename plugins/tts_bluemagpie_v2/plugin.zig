@@ -133,13 +133,6 @@ fn join(a: std.mem.Allocator, root: []const u8, rel: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/{s}", .{ root, rel });
 }
 
-fn loadWeights(a: std.mem.Allocator, root: []const u8, rel: []const u8, what: []const u8) ?ops.Weights {
-    return ops.loadFile(a, root, rel) catch |err| {
-        log.err("[tts_bluemagpie_v2] pack: the {s} weights ({s}): {s}", .{ what, rel, @errorName(err) });
-        return null;
-    };
-}
-
 /// The base and codec namespaces into the renderer's map: the renderer's own tensors reference them by name, and
 /// `engine.zig` reads one map. A name that both files carry is a converter bug, refused with the name.
 fn merge(a: std.mem.Allocator, dst: *ops.Weights, src: *ops.Weights, what: []const u8) !void {
@@ -158,140 +151,239 @@ fn merge(a: std.mem.Allocator, dst: *ops.Weights, src: *ops.Weights, what: []con
     }
 }
 
+/// The load's refusals, one name per way a pack can be wrong; `refusal` gives each the host's `Verdict`, so a
+/// refused pack reaches the client by name. A `load` that returned `null` left `out` unset (the host read `.ok`
+/// with no engine) and never ran an `errdefer`, so a half-loaded pack kept its arena, its tables and its weights
+/// (`CLAUDE.md` rule 6).
+const LoadError = error{
+    OutOfMemory,
+    ListingOverflow,
+    ListingFailed,
+    FoldersTooDeep,
+    ConfigUnreadable,
+    ConfigInvalid,
+    VocabUnreadable,
+    VocabInvalid,
+    ElasticityUnreadable,
+    ElasticityInvalid,
+    SimplifyUnreadable,
+    SimplifyInvalid,
+    RendererUnreadable,
+    BaseUnreadable,
+    CodecUnreadable,
+    NamespaceCollision,
+    TimingUnreadable,
+    WatermarkUnreadable,
+    VoiceUnreadable,
+    HeadsUnreadable,
+    BarbetUnreadable,
+    CampplusUnreadable,
+    SidecarUnreadable,
+    SidecarInvalid,
+    TokenizerInvalid,
+    SegmenterInvalid,
+    EnglishInvalid,
+    TaiwaneseInvalid,
+    G2pInvalid,
+    MandarinInvalid,
+    RenderInvalid,
+    GeometryMismatch,
+};
+
+/// The text of each refusal, and the code the host shows: static strings, so the host may read `why` after `load`
+/// returns (`abi/common.zig:25-45`).
+fn refusal(err: LoadError) abi.Verdict {
+    return switch (err) {
+        error.OutOfMemory => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: out of memory"),
+        error.ListingOverflow => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's folders hold more names than the reader can list"),
+        error.ListingFailed => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's folders do not read"),
+        error.FoldersTooDeep => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's folders nest deeper than this family's"),
+        error.ConfigUnreadable => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack has no readable config.json"),
+        error.ConfigInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: config.json is not a config this plugin runs"),
+        error.VocabUnreadable => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack has no readable vocab.json"),
+        error.VocabInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: vocab.json is not the two symbol tables"),
+        error.ElasticityUnreadable => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack has no readable phone_stats.json"),
+        error.ElasticityInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: phone_stats.json is not the elasticity column"),
+        error.SimplifyUnreadable => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack has no readable simplify.json"),
+        error.SimplifyInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: simplify.json is not hanziconv's map"),
+        error.RendererUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's renderer weights do not load"),
+        error.BaseUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's base weights do not load"),
+        error.CodecUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's codec weights do not load"),
+        error.NamespaceCollision => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the base and codec namespaces collide with the renderer's"),
+        error.TimingUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's timing weights do not load"),
+        error.WatermarkUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's watermark weights do not load"),
+        error.VoiceUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's voice prior does not load"),
+        error.HeadsUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's heads do not load"),
+        error.BarbetUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's Barbet release does not load"),
+        error.CampplusUnreadable => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's speaker encoder does not load"),
+        error.SidecarUnreadable => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack has no readable speaker-encoder sidecar"),
+        error.SidecarInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the speaker-encoder sidecar does not describe its weights"),
+        error.TokenizerInvalid => abi.Verdict.refuse(.failed, "tts_bluemagpie_v2: the pack's tokenizer.json does not load"),
+        error.SegmenterInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's segmenter tables do not load"),
+        error.EnglishInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's English lexicon does not load"),
+        error.TaiwaneseInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's Taiwanese tables do not load"),
+        error.G2pInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's zh G2P table does not load"),
+        error.MandarinInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's Mandarin tables do not load"),
+        error.RenderInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's weights do not compose the render stack"),
+        error.GeometryMismatch => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: config.json's geometry is not the renderer's"),
+    };
+}
+
 fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
-    _ = out;
+    const e = loadPack(gpa, ctx) catch |err| {
+        out.* = refusal(err);
+        return null;
+    };
+    return e;
+}
+
+/// The pack, loaded once. Every allocation is a local owned by an `errdefer` until it moves into `Engine` at the
+/// end, so a refusal anywhere frees what the steps before it took.
+fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
     const dir = ctx.dir;
     const root = ctx.model_dir.slice();
-    const a = gpa;
     const io = std.Io.Threaded.global_single_threaded.io();
     log.info("[tts_bluemagpie_v2] loading {s}", .{root});
 
-    var cbuf: [256 << 10]u8 = undefined;
+    // The folders first: `billLoad` reserved for exactly this walk (`config.zig:packBytes`), and a pack whose
+    // folders cannot be listed has a bill this plugin cannot stand behind.
+    _ = config.packBytes(dir) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: the folder walk: {s}", .{@errorName(err)});
+        return switch (err) {
+            error.ListingOverflow => error.ListingOverflow,
+            error.ListingFailed => error.ListingFailed,
+            error.TooDeep => error.FoldersTooDeep,
+        };
+    };
+
     var diag: config.Diag = .{};
     defer diag.deinit();
-    const cfg_json = readPack(dir, "config.json", &cbuf) orelse return refuseLoad("config.json does not read");
+
+    var cbuf: [256 << 10]u8 = undefined;
+    const cfg_json = readPack(dir, "config.json", &cbuf) orelse return error.ConfigUnreadable;
     var cfg = config.parseConfig(a, cfg_json, &diag) catch |err| {
         log.err("[tts_bluemagpie_v2] config.json: {s} ({s})", .{ diag.message, @errorName(err) });
-        return refuseLoad("config.json is not a pack config this plugin runs");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.ConfigInvalid;
     };
     errdefer cfg.deinit();
 
     var vbuf: [256 << 10]u8 = undefined;
-    const vocab_json = readPack(dir, cfg.vocab, &vbuf) orelse return null;
+    const vocab_json = readPack(dir, cfg.vocab, &vbuf) orelse return error.VocabUnreadable;
     var vocab = config.parseVocab(a, vocab_json, &diag) catch |err| {
         log.err("[tts_bluemagpie_v2] {s}: {s} ({s})", .{ cfg.vocab, diag.message, @errorName(err) });
-        return refuseLoad("the pack's vocab.json is not the two symbol tables");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.VocabInvalid;
     };
     errdefer vocab.deinit();
-    if (vocab.renderer.count() != 614) log.warn("[tts_bluemagpie_v2] vocab: {d} renderer rows, the reference's 614", .{vocab.renderer.count()});
 
     var sbuf: [512 << 10]u8 = undefined;
-    var el: config.Elasticity = undefined;
-    if (readPack(dir, cfg.tables.phone_stats, &sbuf)) |json| {
-        el = config.parseElasticity(a, json, &diag) catch |err| {
-            log.err("[tts_bluemagpie_v2] {s}: {s} ({s})", .{ cfg.tables.phone_stats, diag.message, @errorName(err) });
-            return refuseLoad("the pack's phone_stats.json is not the elasticity column");
-        };
-    } else return null;
+    const stats = readPack(dir, cfg.tables.phone_stats, &sbuf) orelse return error.ElasticityUnreadable;
+    var el = config.parseElasticity(a, stats, &diag) catch |err| {
+        log.err("[tts_bluemagpie_v2] {s}: {s} ({s})", .{ cfg.tables.phone_stats, diag.message, @errorName(err) });
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.ElasticityInvalid;
+    };
     errdefer el.deinit();
 
-    // The hanziconv map the Mandarin front end takes at load (`Deps.simplify`).
+    // The hanziconv map the Mandarin front end takes at load (`Deps.simplify`, `mandarin.zig`). `dir` reads paths
+    // relative to the pack root (`abi/common.zig:76-114`), so the name is the config's table folder, never the model
+    // directory joined with it.
     var simplify: config.Simplify = undefined;
     {
-        var sbuf2: [4 << 20]u8 = undefined;
-        const mdir = join(a, root, cfg.tables.mandarin) catch return outOfMemory();
-        defer a.free(mdir);
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-        const file = std.fmt.bufPrint(&pbuf, "{s}/simplify.json", .{mdir}) catch return outOfMemory();
-        const body = readPack(dir, file, &sbuf2) orelse return null;
+        const file = std.fmt.bufPrint(&pbuf, "{s}/simplify.json", .{cfg.tables.mandarin}) catch return error.SimplifyUnreadable;
+        var sbuf2: [4 << 20]u8 = undefined;
+        const body = readPack(dir, file, &sbuf2) orelse return error.SimplifyUnreadable;
         simplify = config.parseSimplify(a, body, &diag) catch |err| {
             log.err("[tts_bluemagpie_v2] {s}: {s} ({s})", .{ file, diag.message, @errorName(err) });
-            return refuseLoad("the pack's simplify.json is not hanziconv's map");
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.SimplifyInvalid;
         };
     }
     errdefer simplify.deinit();
 
-    var renderer = loadWeights(a, root, cfg.renderer, "renderer") orelse return null;
+    var renderer = try loadWeights(a, root, cfg.renderer, .renderer);
     errdefer renderer.deinit();
-    inline for (.{ .{ "base", cfg.base }, .{ "codec", cfg.codec } }) |which| {
-        var w = loadWeights(a, root, which[1], which[0]) orelse return null;
+    inline for (.{ .{ "base", cfg.base, Weight.base }, .{ "codec", cfg.codec, Weight.codec } }) |which| {
+        var w = try loadWeights(a, root, which[1], which[2]);
         defer w.deinit();
         merge(a, &renderer, &w, which[0]) catch |err| {
             log.err("[tts_bluemagpie_v2] pack: merging the {s} weights: {s}", .{ which[0], @errorName(err) });
-            return refuseLoad("the pack's base and codec namespaces collide with the renderer's");
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.NamespaceCollision;
         };
     }
 
-    var timing_w = loadWeights(a, root, cfg.timing, "timing") orelse return null;
+    var timing_w = try loadWeights(a, root, cfg.timing, .timing);
     errdefer timing_w.deinit();
-    var watermark_w = loadWeights(a, root, cfg.watermark, "watermark") orelse return null;
+    var watermark_w = try loadWeights(a, root, cfg.watermark, .watermark);
     errdefer watermark_w.deinit();
-    var prior_w = loadWeights(a, root, cfg.voice, "voice prior") orelse return null;
+    var prior_w = try loadWeights(a, root, cfg.voice, .voice);
     errdefer prior_w.deinit();
-    var heads_w = loadWeights(a, root, cfg.heads, "heads") orelse return null;
+    var heads_w = try loadWeights(a, root, cfg.heads, .heads);
     errdefer heads_w.deinit();
-    var barbet_w = loadWeights(a, root, cfg.barbet, "Barbet") orelse return null;
+    var barbet_w = try loadWeights(a, root, cfg.barbet, .barbet);
     errdefer barbet_w.deinit();
-    var campplus_w = loadWeights(a, root, cfg.campplus, "speaker encoder") orelse return null;
+    var campplus_w = try loadWeights(a, root, cfg.campplus, .campplus);
     errdefer campplus_w.deinit();
 
-    const cam_geo = campplusGeometry(dir, root, cfg.campplus_sidecar) orelse return null;
+    var cam_geo = try campplusGeometry(a, dir, cfg.campplus_sidecar);
+    errdefer cam_geo.deinit(a);
     const cam = campplus.CamPlus.init(&campplus_w, cam_geo) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: the speaker encoder's structure: {s}", .{@errorName(err)});
-        return refuseLoad("the pack's speaker encoder does not match its sidecar");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.SidecarInvalid;
     };
     const barbet_model = barbet.Barbet.init(&barbet_w) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: the Barbet release: {s}", .{@errorName(err)});
-        return refuseLoad("the pack's Barbet release does not load");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;
     };
 
     var tok = kit.tokenizer.loadTokenizer(io, a, root) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tokenizer, @errorName(err) });
-        return refuseLoad("the pack's tokenizer.json does not load");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.TokenizerInvalid;
     };
     errdefer tok.deinit();
 
-    const segpath = join(a, root, cfg.tables.pkuseg) catch return outOfMemory();
+    const segpath = try join(a, root, cfg.tables.pkuseg);
     defer a.free(segpath);
     var segmenter = pkuseg.Segmenter.load(a, segpath) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.pkuseg, @errorName(err) });
-        return refuseLoad("the pack's segmenter tables do not load");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.SegmenterInvalid;
     };
     errdefer segmenter.deinit();
 
-    const enpath = join(a, root, cfg.tables.english) catch return outOfMemory();
+    const enpath = try join(a, root, cfg.tables.english);
     defer a.free(enpath);
     var lex = english.Lexicon.load(a, enpath) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.english, @errorName(err) });
-        return refuseLoad("the pack's English lexicon does not load");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.EnglishInvalid;
     };
     errdefer lex.deinit();
 
-    const twpath = join(a, root, cfg.tables.taiwanese) catch return outOfMemory();
+    const twpath = try join(a, root, cfg.tables.taiwanese);
     defer a.free(twpath);
     var tl = taiwanese.Frontend.load(a, twpath) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.taiwanese, @errorName(err) });
-        return refuseLoad("the pack's Taiwanese tables do not load");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.TaiwaneseInvalid;
     };
     errdefer tl.deinit();
 
-    const g2ppath = join(a, root, cfg.tables.g2p_zh) catch return outOfMemory();
+    const g2ppath = try join(a, root, cfg.tables.g2p_zh);
     defer a.free(g2ppath);
     var g2p = g2p_zh.Table.load(a, g2ppath) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.g2p_zh, @errorName(err) });
-        return refuseLoad("the pack's zh G2P table does not load");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.G2pInvalid;
     };
     errdefer g2p.deinit();
 
-    const zhpath = join(a, root, cfg.tables.mandarin) catch return outOfMemory();
+    const zhpath = try join(a, root, cfg.tables.mandarin);
     defer a.free(zhpath);
     var zh = frontend.loadMandarin(a, zhpath, &segmenter, &lex, .{ .pairs = simplify.pairs }, null) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ cfg.tables.mandarin, @errorName(err) });
-        return refuseLoad("the pack's Mandarin tables do not load");
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.MandarinInvalid;
     };
     errdefer zh.deinit(a);
 
-    const vowels = vowelSet(a, &vocab.renderer) catch return outOfMemory();
+    const vowels = vowelSet(a, &vocab.renderer) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: the vowel set: {s}", .{@errorName(err)});
+        return error.OutOfMemory;
+    };
     errdefer a.free(vowels);
 
     const stream = ops.Stream{ .ctx = ctx.stream.ctx };
@@ -311,11 +403,26 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         .elasticity = &el.map,
     }) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: the render stack: {s}", .{@errorName(err)});
-        return null;
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;
     };
     errdefer render.deinit();
 
-    const e = a.create(Engine) catch return outOfMemory();
+    // `geometry` sizes `billRequest` and the weights state the same widths: a config that disagrees bills a lower
+    // bound than the render allocates, so it is refused here, by name (`config.zig:checkGeometry`).
+    config.checkGeometry(cfg.geometry, @intCast(render.stack.width()), @intCast(render.flow_geo.width), &diag, a) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: {s} ({s})", .{ diag.message, @errorName(err) });
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.GeometryMismatch;
+    };
+
+    const fbank = voice.Fbank.init(80) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: the fbank: {s}", .{@errorName(err)});
+        return error.RenderInvalid;
+    };
+
+    const scratch = try a.alloc(u8, 256 << 10);
+    errdefer a.free(scratch);
+
+    const e = try a.create(Engine);
     e.* = .{
         .a = a,
         .stream = stream,
@@ -334,11 +441,7 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         .campplus_w = campplus_w,
         .cam_geo = cam_geo,
         .cam = cam,
-        .fbank = voice.Fbank.init(80) catch |err| {
-            log.err("[tts_bluemagpie_v2] pack: the fbank: {s}", .{@errorName(err)});
-            a.destroy(e);
-            return null;
-        },
+        .fbank = fbank,
         .tok = tok,
         .segmenter = segmenter,
         .zh = zh,
@@ -346,46 +449,54 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         .tl = tl,
         .g2p = g2p,
         .render = render,
-        .scratch = a.alloc(u8, 256 << 10) catch return outOfMemory(),
+        .scratch = scratch,
         .wav = .empty,
     };
     log.info("[tts_bluemagpie_v2] loaded: {d} renderer rows, {d} timing rows, {d} vowels", .{ vocab.renderer.count(), vocab.timing.count(), vowels.len });
     return e;
 }
 
-fn campplusGeometry(dir: *const abi.PackDir, root: []const u8, sidecar: []const u8) ?campplus.Geometry {
-    var buf: [256 << 10]u8 = undefined;
-    const json = readPack(dir, sidecar, &buf) orelse return null;
-    var fx = ops.Fixture.parse(gpa, json) catch |err| {
-        log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ sidecar, @errorName(err) });
-        return null;
-    };
-    defer fx.deinit();
-    _ = root;
-    return campplus.sidecarGeometry(gpa, &fx) catch |err| {
-        log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ sidecar, @errorName(err) });
-        return null;
+/// The weight files, one per map: `ops.loadFile`'s error is this plugin's refusal for that part of the pack.
+const Weight = enum { renderer, base, codec, timing, watermark, voice, heads, barbet, campplus };
+
+fn loadWeights(a: std.mem.Allocator, root: []const u8, rel: []const u8, which: Weight) LoadError!ops.Weights {
+    return ops.loadFile(a, root, rel) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: the {s} weights ({s}): {s}", .{ @tagName(which), rel, @errorName(err) });
+        return if (err == error.OutOfMemory) error.OutOfMemory else switch (which) {
+            .renderer => error.RendererUnreadable,
+            .base => error.BaseUnreadable,
+            .codec => error.CodecUnreadable,
+            .timing => error.TimingUnreadable,
+            .watermark => error.WatermarkUnreadable,
+            .voice => error.VoiceUnreadable,
+            .heads => error.HeadsUnreadable,
+            .barbet => error.BarbetUnreadable,
+            .campplus => error.CampplusUnreadable,
+        };
     };
 }
 
-fn vowelSet(a: std.mem.Allocator, vocab: *const plan.Vocab) ![]const []const u8 {
+fn campplusGeometry(a: std.mem.Allocator, dir: *const abi.PackDir, sidecar: []const u8) LoadError!campplus.Geometry {
+    var buf: [256 << 10]u8 = undefined;
+    const json = readPack(dir, sidecar, &buf) orelse return error.SidecarUnreadable;
+    var fx = ops.Fixture.parse(a, json) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ sidecar, @errorName(err) });
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.SidecarInvalid;
+    };
+    defer fx.deinit();
+    return campplus.sidecarGeometry(a, &fx) catch |err| {
+        log.err("[tts_bluemagpie_v2] pack: {s}: {s}", .{ sidecar, @errorName(err) });
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.SidecarInvalid;
+    };
+}
+
+fn vowelSet(a: std.mem.Allocator, vocab: *const plan.Vocab) error{OutOfMemory}![]const []const u8 {
     const symbols = try a.alloc([]const u8, vocab.count());
     var i: usize = 0;
     var it = vocab.iterator();
     while (it.next()) |e| : (i += 1) symbols[i] = e.key_ptr.*;
     defer a.free(symbols);
-    const vowels = control.vowelSet(a, symbols) catch return error.OutOfMemory;
-    return vowels;
-}
-
-fn refuseLoad(comptime why: []const u8) ?*anyopaque {
-    log.err("[tts_bluemagpie_v2] {s}", .{why});
-    return null;
-}
-
-fn outOfMemory() ?*anyopaque {
-    log.err("[tts_bluemagpie_v2] load: out of memory", .{});
-    return null;
+    return control.vowelSet(a, symbols) catch return error.OutOfMemory;
 }
 
 fn unload(env: *anyopaque) callconv(.c) void {
@@ -394,6 +505,10 @@ fn unload(env: *anyopaque) callconv(.c) void {
     e.render.deinit();
     e.wav.deinit(a);
     a.free(e.scratch);
+    // `vowelSet`'s slice: its strings belong to the vocab's arena, freed below with it.
+    a.free(e.vowels);
+    // The sidecar's own conv lists; `e.cam.geo` is a copy that aliases these.
+    e.cam_geo.deinit(a);
     e.g2p.deinit();
     e.tl.deinit();
     e.lex.deinit();
@@ -552,4 +667,191 @@ fn encode(env: *anyopaque, out: *abi.Str) callconv(.c) abi.Verdict {
 pub fn conformanceFixture(_: std.mem.Allocator) !kit.sdk.fixture.Fixture {
     if (builtin.is_test) return error.SkipZigTest;
     return error.NoConformanceFixture;
+}
+
+// ── tests ──
+//
+// `zig build test` is rooted at `config.zig` and links nothing but libSystem, so this file's test runs in the live
+// binary, which imports it (`live_tests.zig`): a refused load still allocates through the host allocator and maps
+// weight files, and only a test with the kit's MLX open can see that.
+
+const testing = std.testing;
+
+/// A `PackDir` over a real directory: the load reads its configs through `dir` and its weights through paths under
+/// `ctx.model_dir`, so both point at this root (`abi/common.zig:77-114`).
+const FsDir = struct {
+    root: []const u8,
+
+    fn io() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    fn path(self: *const FsDir, rel: []const u8, buf: []u8) ?[]const u8 {
+        if (rel.len == 0) return self.root;
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ self.root, rel }) catch null;
+    }
+
+    fn packDir(self: *const FsDir) abi.PackDir {
+        return .{ .ctx = @constCast(self), .exists = exists, .read = read, .safetensors_header = header, .list = list, .file_bytes = fileBytes };
+    }
+
+    fn exists(ctx: ?*anyopaque, rel: abi.Str) callconv(.c) bool {
+        const self: *const FsDir = @ptrCast(@alignCast(ctx.?));
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const p = self.path(rel.slice(), &buf) orelse return false;
+        _ = std.Io.Dir.cwd().statFile(io(), p, .{}) catch return false;
+        return true;
+    }
+
+    fn read(ctx: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+        const self: *const FsDir = @ptrCast(@alignCast(ctx.?));
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const p = self.path(rel.slice(), &pbuf) orelse return abi.Verdict.refuse(.failed, "no such file in the pack");
+        const body = std.Io.Dir.cwd().readFileAlloc(io(), p, std.heap.c_allocator, .limited(cap)) catch |err|
+            return abi.Verdict.refuse(if (err == error.StreamTooLong) .too_large else .failed, "the file does not read");
+        defer std.heap.c_allocator.free(body);
+        @memcpy(buf[0..body.len], body);
+        len.* = body.len;
+        return .{};
+    }
+
+    /// This plugin never reads a header through `dir` (its weights come through `ops.loadFile`), so the entry exists
+    /// only to complete the table.
+    fn header(_: ?*anyopaque, _: abi.Str, _: [*]u8, _: usize, _: *usize) callconv(.c) abi.Verdict {
+        return abi.Verdict.refuse(.failed, "this plugin reads no safetensors header through the pack directory");
+    }
+
+    fn list(ctx: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+        const self: *const FsDir = @ptrCast(@alignCast(ctx.?));
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const p = self.path(rel.slice(), &pbuf) orelse return abi.Verdict.refuse(.failed, "no such folder in the pack");
+        var d = std.Io.Dir.cwd().openDir(io(), p, .{ .iterate = true }) catch
+            return abi.Verdict.refuse(.failed, "no such folder in the pack");
+        defer d.close(io());
+        var n: usize = 0;
+        var it = d.iterate();
+        while ((it.next(io()) catch return abi.Verdict.refuse(.failed, "the folder does not list"))) |ent| {
+            const folder = ent.kind == .directory;
+            if (n + ent.name.len + 1 + @intFromBool(folder) > cap)
+                return abi.Verdict.refuse(.too_large, "listing larger than the read bound");
+            @memcpy(buf[n..][0..ent.name.len], ent.name);
+            n += ent.name.len;
+            if (folder) {
+                buf[n] = '/';
+                n += 1;
+            }
+            buf[n] = 0;
+            n += 1;
+        }
+        len.* = n;
+        return .{};
+    }
+
+    fn fileBytes(ctx: ?*anyopaque, rel: abi.Str) callconv(.c) u64 {
+        const self: *const FsDir = @ptrCast(@alignCast(ctx.?));
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const p = self.path(rel.slice(), &buf) orelse return 0;
+        const st = std.Io.Dir.cwd().statFile(io(), p, .{}) catch return 0;
+        return if (st.kind == .file) st.size else 0;
+    }
+};
+
+/// `config.json` of the smallest pack this plugin claims (the fields `config.zig` requires, at the reference's
+/// values).
+const minimal_config =
+    \\{"model_type":"bluemagpie_tts_v2",
+    \\ "weights":{"renderer":"renderer.safetensors","base":"base.safetensors","codec":"codec.safetensors",
+    \\  "timing":"timing.safetensors","voice":"voice.safetensors","watermark":"watermark.safetensors",
+    \\  "heads":"heads.safetensors","barbet":"model.safetensors","campplus":"campplus.safetensors",
+    \\  "campplus_sidecar":"campplus.json","tokenizer":"tokenizer.json","vocab":"vocab.json"},
+    \\ "geometry":{"score_width":768,"flow_width":1024,"latent_dim":32,"state_dim":1536},
+    \\ "timing_heads":4,"decode_centered_past":true,"anchor":false,"english":true,"split_words":true,
+    \\ "number_head":true,"g2p_head":true,
+    \\ "tables":{"pkuseg":"tables/pkuseg","mandarin":"tables/mandarin","english":"tables/english",
+    \\  "taiwanese":"tables/taiwanese","g2p_zh":"tables/g2p_zh","phone_stats":"tables/phone_stats.json"},
+    \\ "voice":{"prior_guidance":2.0,"prior_temperature":0.6}}
+;
+
+/// A `vocab.json` of the reference's two sizes (the parsers refuse any other), `<silence>` at row 0.
+fn vocabJson(a: std.mem.Allocator, renderer: u32, timing: u32) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "{\"renderer\":{\"<silence>\":0");
+    var i: u32 = 1;
+    while (i < renderer) : (i += 1) try out.print(a, ",\"r{d}\":{d}", .{ i, i });
+    try out.appendSlice(a, "},\"timing\":{");
+    i = 0;
+    while (i < timing) : (i += 1) try out.print(a, "{s}\"t{d}\":{d}", .{ if (i == 0) "" else ",", i, i });
+    try out.appendSlice(a, "}}");
+    return out.toOwnedSlice(a);
+}
+
+test "tts_bluemagpie_v2 plugin: a load refused after the weights are mapped frees every piece" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pack", .{tmp.sub_path[0..]});
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "pack/tables/mandarin");
+
+    const vocab = try vocabJson(a, config.renderer_rows, config.timing_rows);
+    defer a.free(vocab);
+    const renderer = try kit.sdk.fixture.safetensors(a, &.{.{
+        .name = "score.phone.weight",
+        .shape = &.{ 2, 2 },
+        .data = &.{ 1, 2, 3, 4 },
+    }});
+    defer a.free(renderer);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/config.json", .data = minimal_config });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/vocab.json", .data = vocab });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/tables/phone_stats.json", .data = "{\"phones\":{}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/tables/mandarin/simplify.json", .data = "[[13427,13383]]" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/renderer.safetensors", .data = renderer });
+
+    var fs = FsDir{ .root = root };
+    const dir = fs.packDir();
+    var ctx = abi.LoadCtx{ .model_dir = abi.Str.of(root), .dir = &dir };
+    // mlx-c's default error handler exits the process (`sdk/host_process.zig:113-121`); the kit's latch turns a
+    // missing weight file into `error.MlxError`, which is the refusal this test runs on.
+    kit.mlx.installErrorHandler();
+
+    // `base.safetensors` is absent. By then the config's arena, the two vocabularies, the elasticity column, the
+    // hanziconv map and the renderer's map are all owned, and `return null` used to leave every one of them behind
+    // (`testing.allocator` notices a leak at the end of this test).
+    try testing.expectError(error.BaseUnreadable, loadPack(a, &ctx));
+    try testing.expectEqual(abi.Verdict.Code.failed, refusal(error.BaseUnreadable).code);
+    try testing.expect(std.mem.indexOf(u8, refusal(error.BaseUnreadable).why.slice(), "base weights") != null);
+
+    // A base file that renames one of the renderer's tensors refuses after both maps are mapped: the collision frees
+    // the moved tensor and its name, and the `errdefer`s free both maps.
+    const colliding = try kit.sdk.fixture.safetensors(a, &.{.{
+        .name = "score.phone.weight",
+        .shape = &.{ 2, 2 },
+        .data = &.{ 5, 6, 7, 8 },
+    }});
+    defer a.free(colliding);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/base.safetensors", .data = colliding });
+    try testing.expectError(error.NamespaceCollision, loadPack(a, &ctx));
+
+    // The same pack with the colliding half renamed gets as far as the codec: the merge freed the base map and the
+    // renderer's, and the codec's absence is the next named refusal.
+    const merged = try kit.sdk.fixture.safetensors(a, &.{.{
+        .name = "base.norm",
+        .shape = &.{2},
+        .data = &.{ 5, 6 },
+    }});
+    defer a.free(merged);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/base.safetensors", .data = merged });
+    try testing.expectError(error.CodecUnreadable, loadPack(a, &ctx));
+
+    // `load` answers the host with the refusal instead of the bare null the host read as success (`plugin.zig:load`).
+    var verdict: abi.Verdict = .{};
+    try testing.expectEqual(@as(?*anyopaque, null), load(&ctx, &verdict));
+    try testing.expectEqual(abi.Verdict.Code.failed, verdict.code);
+    try testing.expect(std.mem.indexOf(u8, verdict.why.slice(), "codec weights") != null);
+
+    // The three failures latched three MLX errors; leave none behind for the tests after this one.
+    var msg: [512]u8 = undefined;
+    while (kit.mlx.takeError(&msg)) |_| {}
 }

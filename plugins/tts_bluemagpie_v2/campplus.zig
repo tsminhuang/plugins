@@ -67,6 +67,15 @@ pub const Geometry = struct {
     layers: []const Conv,
     /// The last transit, folded with the projection's `out_nonlinear` BatchNorm (`DTDNN.py:88-95`).
     transit3: Conv,
+
+    /// The sidecar's two lists, which `geometry` allocates and `plugin.zig`'s `unload` releases; every other field is
+    /// a value. `CamPlus.geo` is a copy of this struct and aliases both slices.
+    pub fn deinit(self: *Geometry, a: std.mem.Allocator) void {
+        a.free(self.fcm);
+        a.free(self.layers);
+        self.fcm = &.{};
+        self.layers = &.{};
+    }
 };
 
 /// The kernel of one frequency-channel conv (`DTDNN.py:21-27,39-47`): stride along the frequency axis, square
@@ -469,6 +478,7 @@ fn convList(a: std.mem.Allocator, v: std.json.Value) Error![]Conv {
         else => return error.BadFixture,
     };
     const out = try a.alloc(Conv, items.len);
+    errdefer a.free(out);
     for (items, 0..) |item, i| out[i] = try convValue(item);
     return out;
 }
@@ -493,14 +503,20 @@ fn geometry(a: std.mem.Allocator, fx: *ops.Fixture) Error!Geometry {
         .object => |o| o,
         else => return error.BadFixture,
     };
+    // The two lists are allocated before anything else can refuse, so a sidecar that fails after them frees them
+    // here instead of leaving them to a caller that never receives the geometry.
+    const fcm = try convList(a, obj.get("fcm") orelse return error.BadFixture);
+    errdefer a.free(fcm);
+    const layers = try convList(a, obj.get("layers") orelse return error.BadFixture);
+    errdefer a.free(layers);
     var geo = Geometry{
         .bn_eps = try fx.number("geometry", "bn_eps"),
         .seg_len = try intValue(obj.get("seg_len") orelse return error.BadFixture),
         .dilations = undefined,
         .splits = undefined,
-        .fcm = try convList(a, obj.get("fcm") orelse return error.BadFixture),
+        .fcm = fcm,
         .tdnn = try convValue(obj.get("tdnn") orelse return error.BadFixture),
-        .layers = try convList(a, obj.get("layers") orelse return error.BadFixture),
+        .layers = layers,
         .transit3 = try convValue(obj.get("transit3") orelse return error.BadFixture),
     };
     const dils = switch (obj.get("dilations") orelse return error.BadFixture) {
