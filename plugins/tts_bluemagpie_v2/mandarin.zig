@@ -205,9 +205,9 @@ const vowel_rows = [_]struct { base: []const u8, accented: [5][]const u8 }{
 // ── the shape of the units ──
 
 /// One pronunciation: its phone strings.
-const Phones = []const []const u8;
+pub const Phones = []const []const u8;
 /// The pronunciations of a word, in the reference's order.
-const Prons = []const []const []const u8;
+pub const Prons = []const []const []const u8;
 
 pub const Kind = enum { ordinary, integer, forced, english };
 

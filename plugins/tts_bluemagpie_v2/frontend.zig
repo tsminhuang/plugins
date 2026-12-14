@@ -43,9 +43,8 @@ const campplus = @import("campplus.zig");
 const engine = @import("engine.zig");
 
 const Allocator = std.mem.Allocator;
-/// `mandarin.Phones` and `mandarin.Prons` (both private there): one pronunciation's phones, and a word's list.
-const Phones = []const []const u8;
-const Prons = []const Phones;
+const Phones = mandarin.Phones;
+const Prons = mandarin.Prons;
 const Graph = ops.Graph;
 const Weights = ops.Weights;
 
@@ -394,6 +393,9 @@ fn prepareChunk(
         aa.free(enc.offsets);
     } else prompt_ids = plain_ids;
     const shift_tok: u32 = shift + @as(u32, @intCast(tsh));
+
+    // ── the English stress pass (`engine.py:705-711`) ──
+    try stressEnglish(aa, deps, text, @constCast(words));
 
     // ── units (`engine.py:702-718`) ──
     var assembly = fplan.assemble(aa, text, words, deps.vowels, deps.renderer, deps.timing) catch |err| switch (err) {
@@ -1015,6 +1017,59 @@ const HeadSource = struct {
         return out;
     }
 };
+
+// ── the English stress pass (`engine.py:705-711`) ──
+
+/// An English word's phones take the G2P reader's first candidate when the reader answered outside the lexicon
+/// (`extra`, `g2p`, `voted`, `split`), else the stress lexicon's reading when its unstressed form is exactly the
+/// front end's phones. The reference runs this per word before `syllabify`; a word the lexicon compares unequal to
+/// keeps the front end's phones.
+fn stressEnglish(aa: Allocator, deps: Deps, text: []const u8, words: []fplan.Word) Error!void {
+    const lex = deps.english orelse return;
+    var offs = fplan.Offsets.build(aa, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadUtf8,
+    };
+    defer offs.deinit();
+    var src = HeadSource{ .deps = deps };
+    const reader = deps.split_words and deps.g2p_head;
+    for (words) |*w| {
+        const lang = w.lang orelse continue;
+        if (!std.mem.eql(u8, lang, "en")) continue;
+        if (w.span[1] > offs.count()) continue;
+        const word = text[offs.byteAt(w.span[0])..offs.byteAt(w.span[1])];
+        if (reader) {
+            if (lex.altsWith(aa, word, .{ .ctx = @ptrCast(&src), .ask = HeadSource.ask }) catch null) |alts| {
+                defer alts.deinit(aa);
+                switch (alts.how) {
+                    .extra, .g2p, .voted, .split => if (alts.list.len != 0) {
+                        w.phones = try prefixed(aa, alts.list[0]);
+                        continue;
+                    },
+                    else => {},
+                }
+            }
+        }
+        const sp = (lex.stressed(aa, word) catch null) orelse continue;
+        if (sp.len != w.phones.len) continue;
+        var same = true;
+        for (sp, w.phones) |x, p| {
+            const bare = english.base[x.code];
+            const unstressed = if (bare.len != 0 and bare[bare.len - 1] == '1') bare[0 .. bare.len - 1] else bare;
+            if (p.len < 3 or !std.mem.eql(u8, unstressed, p[3..])) {
+                same = false;
+                break;
+            }
+        }
+        if (same) w.phones = try prefixed(aa, sp);
+    }
+}
+
+fn prefixed(aa: Allocator, phones: []const english.Phone) Error![]const []const u8 {
+    const out = aa.alloc([]const u8, phones.len) catch return error.OutOfMemory;
+    for (phones, out) |p, *dst| dst.* = std.fmt.allocPrint(aa, "en_{s}", .{english.base[p.code]}) catch return error.OutOfMemory;
+    return out;
+}
 
 // ── the anchor voice (`engine.py:444-448,977`) ──
 
