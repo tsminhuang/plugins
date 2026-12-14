@@ -298,7 +298,7 @@ def main():
         "outputs": files,
         "python": sys.version.split()[0],
         "unidata": unicodedata.unidata_version,
-        "note": "spacy-pkuseg 1.0.2 models, Apache-2.0; hanziconv 0.3.2 charmap, LGPL-3.0",
+        "note": "spacy-pkuseg 1.0.2 package: MIT (spacy_pkuseg-1.0.2.dist-info/METADATA); hanziconv 0.3.2 charmap: Apache-2.0 (hanziconv-0.3.2.dist-info/METADATA and hanziconv/charmap.py header); spacy_ontonotes and postag model archives: no licence file in its archive",
     }
     with open(os.path.join(args.out, "PROVENANCE.json"), "w", encoding="utf-8") as f:
         json.dump(provenance, f, indent=1, ensure_ascii=False)
