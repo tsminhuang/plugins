@@ -25,7 +25,8 @@ pub const Offset = plan.Offset;
 
 /// The kit's tokenizer. It is `kit.tokenizer` at the repo's `MLX_SERVE_REF`, and one namespace deeper in the 26.12.2
 /// release kit (`kit.tokenizer.tokenizer`); `sdk/tokenizer/` is the same code in both.
-pub const kit_tokenizer = if (@hasDecl(kit.tokenizer, "Tokenizer")) kit.tokenizer else kit.tokenizer.tokenizer;
+const tokenizer_ns = kit.tokenizer;
+pub const kit_tokenizer = if (@hasDecl(tokenizer_ns, "Tokenizer")) tokenizer_ns else tokenizer_ns.tokenizer;
 
 pub const Error = error{
     OutOfMemory,
@@ -82,14 +83,14 @@ pub const Style = struct {
 };
 
 /// `render_ids` of one prompt (`renderer-v5/engine.py:268-269`): the template's bytes, then the ids and offsets.
-pub fn prompt(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, description: ?[]const u8, text: []const u8) !Encoded {
+pub fn prompt(a: std.mem.Allocator, tok: *const kit_tokenizer.Tokenizer, description: ?[]const u8, text: []const u8) !Encoded {
     const bytes = try barbet_plan.renderPrompt(a, description, text);
     defer a.free(bytes);
     return encode(a, tok, bytes);
 }
 
 /// `encode(prompt, add_special_tokens=False)` with offsets (`frontend.py:158`).
-pub fn encode(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, text: []const u8) !Encoded {
+pub fn encode(a: std.mem.Allocator, tok: *const kit_tokenizer.Tokenizer, text: []const u8) !Encoded {
     try checkLayout(tok);
     if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
 
@@ -113,12 +114,12 @@ pub fn encode(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, text: [
 
     // The added tokens split the text first, as the reference's added vocabulary does; each one is one token over
     // its own bytes. The scan is the kit's (`tokenizer.zig:330-353`), longest match at the earliest position.
-    var index = try kit.tokenizer.Tokenizer.SpecialIndex.init(a, &tok.special_tokens);
+    var index = try kit_tokenizer.Tokenizer.SpecialIndex.init(a, &tok.special_tokens);
     defer index.deinit(a);
     var pos: usize = 0;
     var segment: usize = 0;
     while (pos < text.len) {
-        const hit: ?kit.tokenizer.Tokenizer.SpecialIndex.Cand = for (index.candidates(text[pos])) |c| {
+        const hit: ?kit_tokenizer.Tokenizer.SpecialIndex.Cand = for (index.candidates(text[pos])) |c| {
             if (std.mem.startsWith(u8, text[pos..], c.bytes)) break c;
         } else null;
         if (hit) |m| {
@@ -139,7 +140,7 @@ pub fn encode(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, text: [
 /// `frontend.py:155-164` end to end: the transcript-only prompt, its tokens, `off = prompt.index(lm_text)` and the
 /// binding. The ids are the prompt's, which is what the Barbet forward takes (`engine.py:689`), and every token index
 /// in `binding` is against them.
-pub fn chunk(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, lm_text: []const u8, words: []const plan.Span) !Chunk {
+pub fn chunk(a: std.mem.Allocator, tok: *const kit_tokenizer.Tokenizer, lm_text: []const u8, words: []const plan.Span) !Chunk {
     const bytes = try barbet_plan.renderPrompt(a, null, lm_text);
     defer a.free(bytes);
     const enc = try encode(a, tok, bytes);
@@ -151,7 +152,7 @@ pub fn chunk(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, lm_text:
 }
 
 /// `sample_voice`'s two id lists and their difference (`renderer-v5/engine.py:268-283`).
-pub fn styleIds(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, description: ?[]const u8) !Style {
+pub fn styleIds(a: std.mem.Allocator, tok: *const kit_tokenizer.Tokenizer, description: ?[]const u8) !Style {
     const user = try prompt(a, tok, null, "好");
     defer a.free(user.offsets);
     errdefer a.free(user.ids);
@@ -169,7 +170,7 @@ pub fn styleIds(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, descr
 // ── the pieces ──
 
 /// Refuses a tokenizer.json whose encoding rules this file does not implement.
-fn checkLayout(tok: *const kit.tokenizer.Tokenizer) Error!void {
+fn checkLayout(tok: *const kit_tokenizer.Tokenizer) Error!void {
     if (tok.tok_type != .byte_level_bpe or tok.ignore_merges or tok.byte_fallback or tok.nfc or
         tok.metaspace_prepend != .never or tok.metaspace_split or
         tok.pretok_style != .gpt2 or tok.isolated_runs.digits or tok.isolated_runs.cjk)
@@ -182,7 +183,7 @@ fn checkLayout(tok: *const kit.tokenizer.Tokenizer) Error!void {
 /// One segment (no added tokens in it) to ids and offsets.
 fn encodeSegment(
     a: std.mem.Allocator,
-    tok: *const kit.tokenizer.Tokenizer,
+    tok: *const kit_tokenizer.Tokenizer,
     segment: []const u8,
     base: usize,
     starts: []const usize,
@@ -247,8 +248,8 @@ fn pieceEnd(text: []const u8, i: usize) Error!usize {
             }
         }
     }
-    if (try runAfterSpace(text, i, kit.tokenizer.isLetter)) |end| return end;
-    if (try runAfterSpace(text, i, kit.tokenizer.isDigit)) |end| return end;
+    if (try runAfterSpace(text, i, kit_tokenizer.isLetter)) |end| return end;
+    if (try runAfterSpace(text, i, kit_tokenizer.isDigit)) |end| return end;
     if (try runAfterSpace(text, i, isOther)) |end| return end;
 
     // `\s+(?!\S)` then `\s+`: the whole run when nothing non-whitespace follows, else the run's first `n - 1`
@@ -273,14 +274,14 @@ fn runAfterSpace(text: []const u8, i: usize, comptime class: fn (u21) bool) Erro
 }
 
 fn isOther(cp: u21) bool {
-    return !kit.tokenizer.isWhitespaceCp(cp) and !kit.tokenizer.isLetter(cp) and !kit.tokenizer.isDigit(cp);
+    return !kit_tokenizer.isWhitespaceCp(cp) and !kit_tokenizer.isLetter(cp) and !kit_tokenizer.isDigit(cp);
 }
 
 fn wsEnd(text: []const u8, from: usize) usize {
     var end = from;
     while (end < text.len) {
         const cp = cpAt(text, end);
-        if (!kit.tokenizer.isWhitespaceCp(cp)) break;
+        if (!kit_tokenizer.isWhitespaceCp(cp)) break;
         end += cpLen(text, end);
     }
     return end;
@@ -314,7 +315,7 @@ const Heap = std.PriorityQueue(Cand, void, Cand.order);
 /// this vocabulary cannot need). The surviving nodes come out as half-open byte ranges into `uni`.
 fn bpe(
     a: std.mem.Allocator,
-    tok: *const kit.tokenizer.Tokenizer,
+    tok: *const kit_tokenizer.Tokenizer,
     uni: []const u8,
     n_chars: usize,
     nodes: *std.ArrayList(Node),
@@ -360,8 +361,8 @@ fn bpe(
     }
 }
 
-fn push(a: std.mem.Allocator, tok: *const kit.tokenizer.Tokenizer, heap: *Heap, nodes: []const Node, uni: []const u8, l: u32, r: u32) !void {
-    const pair = kit.tokenizer.Tokenizer.MergePair{
+fn push(a: std.mem.Allocator, tok: *const kit_tokenizer.Tokenizer, heap: *Heap, nodes: []const Node, uni: []const u8, l: u32, r: u32) !void {
+    const pair = kit_tokenizer.Tokenizer.MergePair{
         .left = uni[nodes[l].start..nodes[l].end],
         .right = uni[nodes[r].start..nodes[r].end],
     };
@@ -464,7 +465,7 @@ test "tts_bluemagpie_v2 tokens: the tokenizer's load time and bytes, for the plu
     const a = gpa.allocator();
     const rss_before = std.posix.getrusage(0).maxrss;
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-    var tok = try kit.tokenizer.loadTokenizer(io, a, dir);
+    var tok = try kit_tokenizer.loadTokenizer(io, a, dir);
     const ns = std.Io.Clock.awake.now(io).nanoseconds - t0;
     const bytes = gpa.total_requested_bytes;
     const rss_after = std.posix.getrusage(0).maxrss;
@@ -485,7 +486,7 @@ test "tts_bluemagpie_v2 tokens: every recorded text encodes as tokenizers does a
     var fx = try fixture.Fixture.open(a, path);
     defer fx.deinit();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var tok = try kit.tokenizer.loadTokenizer(io, a, dir);
+    var tok = try kit_tokenizer.loadTokenizer(io, a, dir);
     defer tok.deinit();
 
     const cases = try fx.list(null, "cases");
@@ -567,7 +568,7 @@ test "tts_bluemagpie_v2 tokens: every recorded style prompt is sample_voice's" {
     var fx = try fixture.Fixture.open(a, path);
     defer fx.deinit();
     const io = std.Io.Threaded.global_single_threaded.io();
-    var tok = try kit.tokenizer.loadTokenizer(io, a, dir);
+    var tok = try kit_tokenizer.loadTokenizer(io, a, dir);
     defer tok.deinit();
 
     const styles = try fx.list(null, "styles");
