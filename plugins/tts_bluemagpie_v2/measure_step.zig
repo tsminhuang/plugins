@@ -91,9 +91,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // a WAV's data chunk: 16 kHz mono 16-bit, so two bytes a sample past the 44-byte header
         samples = if (out.len > 44) (out.len - 44) / 2 else 0;
     }
-    std.debug.print("STEP {{\"body\":\"{s}\",\"verdict\":\"{s}\",\"why\":\"{s}\",\"samples\":{d},\"audio_s\":{d:.2},\"wall_ms\":{d:.0},\"peak_above_base\":{d},\"base\":{d},\"bill\":{d},\"grant\":{d},\"chunks_est\":{d},\"under_bill\":\"{s}\"}}\n", .{
-        body_path,  @tagName(v.code),                          v.why.slice(), samples, @as(f64, @floatFromInt(samples)) / 16000.0,
-        wall,       peak -| base,                              base,          bill,    grant,
-        chunks_est, if (peak -| base <= bill) "yes" else "NO",
+    std.debug.print("STEP {{\"load_ms\":{d:.0},\"load_bill\":{d},\"body\":\"{s}\",\"verdict\":\"{s}\",\"why\":\"{s}\",\"samples\":{d},\"audio_s\":{d:.2},\"wall_ms\":{d:.0},\"peak_above_base\":{d},\"base\":{d},\"bill\":{d},\"grant\":{d},\"chunks_est\":{d},\"under_bill\":\"{s}\"}}\n", .{
+        load_ms,                                    load_bill,
+        body_path,                                  @tagName(v.code),
+        v.why.slice(),                              samples,
+        @as(f64, @floatFromInt(samples)) / 16000.0, wall,
+        peak -| base,                               base,
+        bill,                                       grant,
+        chunks_est,                                 if (peak -| base <= bill) "yes" else "NO",
     });
 }
