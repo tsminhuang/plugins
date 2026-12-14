@@ -159,6 +159,10 @@ pub fn symbolBase(symbol: []const u8) []const u8 {
 /// `Engine.lock_tempo` (`engine.py:642-661`): without a tempo condition, every phone grows by `exp(tempo_cal)` and
 /// the chunk slows by `rate`; with one, durations are scaled until `tau` matches (x0.8..1.25), inner pauses until
 /// `pi` does (x0.7..1.5), then `rate` applies.
+///
+/// The rows are the model's own, BOS first: `ids`, `dur` and `pause` are all `n + 1` long, `dur[0]` stays 0,
+/// `pause[0]` is the lead and `pause[n]` the trail (`engine.py:722-726` calls this on the model's plan and
+/// `engine.py:745` hands `dur[1:]` to `plan_chunk`); `d[sp]` with `sp = arange(1, len(d))` is that slice.
 pub fn lockTempo(a: Allocator, ids: []const i32, dur: []i32, pause: []i32, rate: f64, tempo: ?[2]f64, tau: [2]f64, pi: [2]f64, mu: []const f32, tempo_cal: f64) Error!void {
     std.debug.assert(ids.len == dur.len and pause.len == dur.len);
     if (tempo == null) {
