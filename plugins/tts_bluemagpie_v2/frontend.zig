@@ -162,7 +162,7 @@ pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
         .{ .ctx = &split, .apply = SplitHook.apply }
     else
         null;
-    var parsed = control.parse(aa, text, .{ .latin = deps.english_trained, .pre = pre, .rewrite = rewrite, .diag = &diag }) catch |err| switch (err) {
+    const parsed = control.parse(aa, text, .{ .latin = deps.english_trained, .pre = pre, .rewrite = rewrite, .diag = &diag }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadUtf8 => return error.BadUtf8,
         else => {
@@ -171,7 +171,7 @@ pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
         },
     };
 
-    var lay = fplan.layout(aa, parsed.text, parsed.spans, parsed.pauses, parsed.anchors, body.max_chars, body.duration) catch |err| switch (err) {
+    const lay = fplan.layout(aa, parsed.text, parsed.spans, parsed.pauses, parsed.anchors, body.max_chars, body.duration) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadUtf8 => return error.BadUtf8,
         error.NoSpeakableText => {
@@ -206,7 +206,7 @@ fn prepareChunk(
     place_out: *?[]const u8,
 ) Error!plan.Chunk {
     const text = c.text;
-    var offs = fplan.Offsets.build(aa, text) catch |err| switch (err) {
+    const offs = fplan.Offsets.build(aa, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadUtf8,
     };
@@ -244,7 +244,7 @@ fn prepareChunk(
                 try boundary.append(aa, .{ .a = u.span[0], .b = u.span[1] });
             };
         }
-        var tw_res = tw.run(aa, text, tl_spans.items, boundary.items, description) catch |err| switch (err) {
+        const tw_res = tw.run(aa, text, tl_spans.items, boundary.items, description) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoReading => {
                 kit.log.err("[tts_bluemagpie_v2] frontend: no Taiwanese reading for {s}", .{text[0..@min(text.len, 60)]});
@@ -332,7 +332,7 @@ fn prepareChunk(
             try list.append(aa, .{ .span = .{ a, b }, .phones = try syms.toOwnedSlice(aa), .lang = u.lang, .token = 0 });
             try spans.append(aa, .{ .start = a, .end = b });
         }
-        var bound = bindWords(aa, deps, lm_text, spans.items) catch |err| switch (err) {
+        const bound = bindWords(aa, deps, lm_text, spans.items) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 kit.log.err("[tts_bluemagpie_v2] frontend: the prompt does not bind the front end's words ({s})", .{@errorName(err)});
@@ -345,7 +345,7 @@ fn prepareChunk(
         for (list.items, word_tokens) |*w, t| w.token = t;
 
         if (tl_spans.items.len != 0) {
-            var spliced = try splice(g, aa, deps, text, offs, list.items, tl_spans.items);
+            const spliced = try splice(g, aa, deps, text, offs, list.items, tl_spans.items);
             words = spliced.words;
             // The splice keeps the front end's words outside the stretches; their tokens were bound above.
             for (words) |*w| {
@@ -386,7 +386,7 @@ fn prepareChunk(
     try stressEnglish(aa, deps, text, @constCast(words));
 
     // ── units (`engine.py:702-718`) ──
-    var assembly = fplan.assemble(aa, text, words, deps.vowels, deps.renderer, deps.timing) catch |err| switch (err) {
+    const assembly = fplan.assemble(aa, text, words, deps.vowels, deps.renderer, deps.timing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownUnit => {
             kit.log.err("[tts_bluemagpie_v2] frontend: a phone of the chunk is in neither vocabulary", .{});
