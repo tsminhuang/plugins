@@ -119,7 +119,7 @@ def reference(run: Path):
     import timing
 
     fe = frontend_cs.CSFrontend(spell_unknown=True)
-    return dict(control=control, stress=english_stress, g2p=english_g2p, fe=fe,
+    return dict(control=control, stress=english_stress, fe=fe,
                 prosody=prosody, timing=timing)
 
 
@@ -279,8 +279,10 @@ def build(run: Path, mods, repo: Path, bundle: Path):
     r.number_reader = lambda: None
     r.nan_numerals = lambda t: t
     r.lex = mods["stress"].StressLexicon()
-    r.reader = mods["g2p"].Reader(model=True)
-    r.split_words = True
+    # This corpus is the model-free front end: g2p=False and no reader, so no text asks the neural n-best and
+    # `split_compounds` does not run (`engine.py:951`). The head and the reader are the next corpus (needs Barbet).
+    r.reader = None
+    r.split_words = False
     r.has_stress = True
     r.has_tempo = False
     r.timing_flow = False
@@ -455,6 +457,33 @@ def prepare_cases(ref, run: Path, mods, sil) -> list:
 RAISES = ["", "   ", "[停]{bogus}", "hello [x]{bad=1}", "\u0000"]
 
 
+def b64(text):
+    import base64
+
+    return base64.b64encode((text or "").encode("utf-8")).decode("ascii")
+
+
+def write_tsv(path: Path, prepare: list) -> None:
+    """One line per chunk, tab separated, so the live test reads plain slices instead of the JSON tree:
+    case, case_chunks, text, description, max_chars, prompt_ids, shift, prefix_token, spans, pauses, lead, first,
+    start, units.  `units` is `symbol US timing US token US word_end US char_a US char_b` joined by `;`; a missing
+    optional is empty."""
+    lines = []
+    for i, case in enumerate(prepare):
+        for chunk in case["chunks"]:
+            units = ";".join(f"{u['symbol']}\x1f{u['timing']}\x1f{u['token']}\x1f{int(u['word_end'])}\x1f{u['char_a']}\x1f{u['char_b']}"
+                             for u in chunk["units"])
+            spans = ";".join(f"{x['a']}:{x['b']}" for x in chunk["spans"])
+            pauses = ";".join(f"{x[0]}:{x[1]}" for x in chunk["pauses"])
+            lead = "" if chunk["lead"] is None else str(chunk["lead"])
+            start = "" if chunk["start"] is None else repr(chunk["start"])
+            lines.append("\t".join([str(i), str(len(case["chunks"])), b64(chunk["text"]), b64(case["description"]),
+                                     str(case["max_chars"]), ",".join(str(t) for t in chunk["prompt_ids"]),
+                                     str(chunk["shift"]), str(chunk["prefix_token"]), spans, pauses, lead,
+                                     "1" if chunk["first"] else "0", start, units]))
+    path.write_text("\n".join(lines) + "\n")
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
@@ -488,7 +517,16 @@ def main(argv):
     ref._prepare = ns["_prepare"].__get__(ref)
     ref.split_compounds = ns["split_compounds"].__get__(ref)
 
+    from hanziconv.charmap import simplified_charmap, traditional_charmap
+
+    pairs, seen = [], set()
+    for tc, sc in zip(traditional_charmap, simplified_charmap):
+        if ord(tc) not in seen:
+            seen.add(ord(tc))
+            pairs.append([ord(tc), ord(sc)])
+    pairs.sort()
     doc = dict(reference=dict(commit="458703a485", python=sys.version.split()[0]),
+               vocab=dict(renderer=ref.vocab, timing=ref.tvocab), vowels=sorted(ref.vowels), simplify=pairs,
                vocabulary=dict(rows=len(ref.vocab), units=int(json.loads((a.bundle / "renderer_config.json").read_text())["args"].get("nan_units", 0))),
                layout=layout_cases(ref, run, mods), prepare=prepare_cases(ref, run, mods, ns["SIL"]), raises=[])
     for text in RAISES:
@@ -498,9 +536,10 @@ def main(argv):
         except Exception as exc:  # the reference's own class name
             doc["raises"].append(dict(text=text, error=type(exc).__name__))
     (out / "frontend.json").write_text(json.dumps(doc, ensure_ascii=False))
+    write_tsv(out / "prepare.tsv", doc["prepare"])
+    (out / "raises.tsv").write_text("".join(f"{b64(r['text'])}\t{r['error'] or ''}\n" for r in doc["raises"]))
     print(f"[frontend] {len(doc['layout'])} layout cases, {len(doc['prepare'])} prepare texts, "
           f"{sum(len(c['chunks']) for c in doc['prepare'])} chunks, {len(doc['raises'])} refusals -> {out / 'frontend.json'}")
-
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

@@ -41,6 +41,7 @@ const barbet = @import("barbet.zig");
 const voice = @import("voice.zig");
 const campplus = @import("campplus.zig");
 const engine = @import("engine.zig");
+const testing = std.testing;
 
 const Allocator = std.mem.Allocator;
 const Phones = mandarin.Phones;
@@ -170,6 +171,10 @@ pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
     var lay = fplan.layout(aa, parsed.text, parsed.spans, parsed.pauses, parsed.anchors, body.max_chars, body.duration) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadUtf8 => return error.BadUtf8,
+        error.NoSpeakableText => {
+            kit.log.err("[tts_bluemagpie_v2] frontend: the markup leaves nothing to speak", .{});
+            return error.Refused;
+        },
         else => {
             kit.log.err("[tts_bluemagpie_v2] frontend: the layout: {s}", .{@errorName(err)});
             return error.Unsupported;
@@ -236,11 +241,11 @@ fn prepareChunk(
                 var owned = f;
                 owned.deinit();
             };
+            // `mandarin.Unit.span` and `taiwanese.Word` are both byte offsets (`mandarin.zig:219`,
+            // `engine.py:569-572`); converting to code points here made every `[台語]` text `BadSpan`.
+            _ = offs;
             if (fe) |f| for (f.units) |u| {
-                try boundary.append(aa, .{
-                    .a = offs.cpAt(u.span[0]) orelse continue,
-                    .b = offs.cpAt(u.span[1]) orelse continue,
-                });
+                try boundary.append(aa, .{ .a = u.span[0], .b = u.span[1] });
             };
         }
         var tw_res = tw.run(aa, text, tl_spans.items, boundary.items, description) catch |err| switch (err) {
@@ -459,11 +464,9 @@ fn tokenOfWords(words: []const fplan.Word, cp: usize) u32 {
 
 fn tokenAt(enc: tokens.Encoded, lm_offset: usize, cp: usize) ?u32 {
     const pos = lm_offset + cp;
-    var found: ?u32 = null;
-    for (enc.offsets, 0..) |o, i| if (o.start <= pos and pos < o.end) {
-        found = @intCast(i);
-    };
-    return found;
+    // the reference's phone front end takes the first token containing the character (`engine.py:573`)
+    for (enc.offsets, 0..) |o, i| if (o.start <= pos and pos < o.end) return @intCast(i);
+    return null;
 }
 
 const Bound = struct {
@@ -1110,3 +1113,260 @@ pub const SpeakerCtx = struct {
         return out;
     }
 };
+
+// ── the fixture (`tools/fixtures_frontend.py`) ──
+
+// BLUEMAGPIE_V2_FRONTEND_FIXTURE=<out>/frontend.json, with the packs under BLUEMAGPIE_V2_{PKUSEG,MANDARIN,ENGLISH,
+// TAIWANESE,G2P_ZH}_PACK and the Barbet release at BLUEMAGPIE_V2_TOKENS_DIR.
+test "tts_bluemagpie_v2 frontend: the reference's 183 chunks, field by field, and its five refusals" {
+    const path = ops.fixturePath("FRONTEND") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // The corpus is parsed into this test's own arena, which never moves: `Fixture` carries its arena by value, so
+    // values parsed by the copy inside a returned `Fixture` outlive an allocator whose address changed.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const fx = blk: {
+        const f = try std.Io.Dir.openFileAbsolute(io, path, .{});
+        defer f.close(io);
+        var rb: [1 << 16]u8 = undefined;
+        var rs = f.reader(io, &rb);
+        const body = try rs.interface.allocRemaining(aa, .limited(64 << 20));
+        break :blk try std.json.parseFromSliceLeaky(std.json.Value, aa, body, .{});
+    };
+
+    const segdir = env("BLUEMAGPIE_V2_PKUSEG_PACK") orelse return error.SkipZigTest;
+    const zhdia = env("BLUEMAGPIE_V2_MANDARIN_PACK") orelse return error.SkipZigTest;
+    const endia = env("BLUEMAGPIE_V2_ENGLISH_PACK") orelse return error.SkipZigTest;
+    const twdir = env("BLUEMAGPIE_V2_TAIWANESE_PACK") orelse return error.SkipZigTest;
+    const g2pdir = env("BLUEMAGPIE_V2_G2P_ZH_PACK") orelse return error.SkipZigTest;
+    const tokdir = env("BLUEMAGPIE_V2_TOKENS_DIR") orelse return error.SkipZigTest;
+
+    // the reference's own vocabulary, vowels and simplification table, recorded beside the corpus
+    var renderer: plan.Vocab = .empty;
+    var timing: plan.Vocab = .empty;
+    {
+        inline for (.{ "renderer", "timing" }) |which| {
+            const obj = fx.object.get("vocab").?.object.get(which).?.object;
+            var it = obj.iterator();
+            while (it.next()) |e| try (if (std.mem.eql(u8, which, "renderer")) &renderer else &timing).put(aa, e.key_ptr.*, @intCast(e.value_ptr.*.integer));
+        }
+    }
+    var vowels: std.ArrayList([]const u8) = .empty;
+    for (fx.object.get("vowels").?.array.items) |v| try vowels.append(aa, v.string);
+    var pairs: std.ArrayList([2]u21) = .empty;
+    for (fx.object.get("simplify").?.array.items) |p| {
+        try pairs.append(aa, .{ @intCast(p.array.items[0].integer), @intCast(p.array.items[1].integer) });
+    }
+
+    var tok = try kit.tokenizer.loadTokenizer(io, a, tokdir);
+    defer tok.deinit();
+    var segmenter = try pkuseg.Segmenter.load(a, segdir);
+    defer segmenter.deinit();
+    var lex = try english.Lexicon.load(a, endia);
+    defer lex.deinit();
+    var tl = try taiwanese.Frontend.load(a, twdir);
+    defer tl.deinit();
+    var g2p = try g2p_zh.Table.load(a, g2pdir);
+    defer g2p.deinit();
+    var zh = try loadMandarin(a, zhdia, &segmenter, &lex, .{ .pairs = pairs.items }, null);
+    defer zh.deinit(a);
+
+    const deps = Deps{
+        .tok = &tok,
+        .segmenter = &segmenter,
+        .mandarin = &zh.frontend,
+        .english = &lex,
+        .taiwanese = &tl,
+        .g2p = &g2p,
+        .renderer = &renderer,
+        .timing = &timing,
+        .vowels = vowels.items,
+        .english_trained = true,
+        .split_words = false,
+        .tl_ok = renderer.get("nan_u321") != null and timing.get("nan_u321") != null,
+        .number_head = false,
+        .g2p_head = false,
+    };
+
+    var g = Graph.init(aa, mlx.mlx_default_gpu_stream_new());
+    defer g.deinit();
+
+    // The corpus also comes as one line per chunk (`prepare.tsv`): plain slices, no JSON tree to outlive.
+    const tsv_path = blk: {
+        const dir = std.fs.path.dirname(path) orelse ".";
+        break :blk try std.fmt.allocPrint(aa, "{s}/prepare.tsv", .{dir});
+    };
+    const tsv = blk: {
+        const f = try std.Io.Dir.openFileAbsolute(io, tsv_path, .{});
+        defer f.close(io);
+        var rb: [1 << 16]u8 = undefined;
+        var rs = f.reader(io, &rb);
+        break :blk try rs.interface.allocRemaining(aa, .limited(64 << 20));
+    };
+
+    var chunks_seen: usize = 0;
+    var body = request.Body{};
+    var case_chunks: usize = 0;
+    var seen_in_case: usize = 0;
+    var want_units: std.ArrayList(WantUnit) = .empty;
+    defer want_units.deinit(aa);
+    var got: Result = undefined;
+    var got_live = false;
+    var it = std.mem.splitScalar(u8, tsv, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        var fields: [14][]const u8 = undefined;
+        var fit = std.mem.splitScalar(u8, line, '\t');
+        var nf: usize = 0;
+        while (fit.next()) |f| : (nf += 1) fit_fields: {
+            if (nf == 14) break :fit_fields;
+            fields[nf] = f;
+        }
+        if (nf != 14) return error.BadFixture;
+        if (seen_in_case == 0) {
+            body = .{
+                .text = try unb64(aa, fields[2]),
+                .max_chars = try std.fmt.parseInt(u32, fields[4], 10),
+            };
+            const desc = try unb64(aa, fields[3]);
+            body.description = if (desc.len == 0) null else desc;
+            case_chunks = try std.fmt.parseInt(usize, fields[1], 10);
+            want_units.clearRetainingCapacity();
+            got = try planRequest(&g, deps, body);
+            got_live = true;
+            try testing.expectEqual(case_chunks, got.chunks.len);
+        }
+        const c = got.chunks[seen_in_case];
+        try testing.expectEqualStrings(try unb64(aa, fields[2]), c.text);
+        try eqlCsv(fields[5], c.prompt_ids);
+        try testing.expectEqual(try std.fmt.parseInt(u32, fields[6], 10), c.shift);
+        try testing.expectEqual(try std.fmt.parseInt(u32, fields[7], 10), c.prefix_token);
+        try eqlUnits(fields[13], c.units, &want_units);
+        try eqlSpans(fields[8], c.spans);
+        try eqlPauses(fields[9], c.pauses);
+        try testing.expectEqual(if (fields[10].len == 0) null else @as(u32, try std.fmt.parseInt(u32, fields[10], 10)), c.lead);
+        try testing.expectEqual(fields[11][0] == '1', c.first);
+        try testing.expectEqual(if (fields[12].len == 0) null else try std.fmt.parseFloat(f64, fields[12]), c.start);
+        chunks_seen += 1;
+        seen_in_case += 1;
+        if (seen_in_case == case_chunks) {
+            seen_in_case = 0;
+            got.deinit();
+            got_live = false;
+        }
+    }
+    if (got_live) got.deinit();
+    try testing.expect(chunks_seen >= 183);
+
+    // the five refusals, by class name: the fixture records the reference's own exception
+    const rpath = std.fmt.allocPrint(aa, "{s}/raises.tsv", .{std.fs.path.dirname(path) orelse "."}) catch return error.OutOfMemory;
+    const raises = blk: {
+        const f = try std.Io.Dir.openFileAbsolute(io, rpath, .{});
+        defer f.close(io);
+        var rb: [1 << 16]u8 = undefined;
+        var rs = f.reader(io, &rb);
+        break :blk try rs.interface.allocRemaining(aa, .limited(1 << 20));
+    };
+    var refused: usize = 0;
+    var rt = std.mem.splitScalar(u8, raises, '\n');
+    while (rt.next()) |line| {
+        if (line.len == 0) continue;
+        var rf = std.mem.splitScalar(u8, line, '\t');
+        const text = try unb64(aa, rf.next() orelse return error.BadFixture);
+        const why = rf.next() orelse return error.BadFixture;
+        if (why.len == 0) continue;
+        if (planRequest(&g, deps, .{ .text = text })) |ok| {
+            var owned = ok;
+            owned.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(Error.Refused, err);
+            refused += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 5), refused);
+}
+
+const WantUnit = struct { symbol: []const u8, timing: []const u8, token: u32, word_end: bool, a: usize, b: usize };
+
+fn unb64(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    const dec = std.base64.standard.Decoder;
+    const n = try dec.calcSizeForSlice(s);
+    const out = try a.alloc(u8, n);
+    try dec.decode(out, s);
+    return out;
+}
+
+fn eqlCsv(want: []const u8, got: []const u32) !void {
+    var it = std.mem.splitScalar(u8, want, ',');
+    var i: usize = 0;
+    while (it.next()) |f| : (i += 1) {
+        if (i >= got.len) return error.TestUnexpectedResult;
+        try testing.expectEqual(try std.fmt.parseInt(u32, f, 10), got[i]);
+    }
+    try testing.expectEqual(got.len, i);
+}
+
+fn eqlUnits(want: []const u8, got: []const plan.Unit, scratch: *std.ArrayList(WantUnit)) !void {
+    scratch.clearRetainingCapacity();
+    var it = std.mem.splitScalar(u8, want, ';');
+    while (it.next()) |u| {
+        if (u.len == 0) continue;
+        var f = std.mem.splitScalar(u8, u, 0x1f);
+        try scratch.append(std.testing.allocator, .{
+            .symbol = f.next() orelse return error.BadFixture,
+            .timing = f.next() orelse return error.BadFixture,
+            .token = try std.fmt.parseInt(u32, f.next() orelse return error.BadFixture, 10),
+            .word_end = (f.next() orelse return error.BadFixture)[0] == '1',
+            .a = try std.fmt.parseInt(usize, f.next() orelse return error.BadFixture, 10),
+            .b = try std.fmt.parseInt(usize, f.next() orelse return error.BadFixture, 10),
+        });
+    }
+    try testing.expectEqual(scratch.items.len, got.len);
+    for (scratch.items, got) |x, u| {
+        try testing.expectEqualStrings(x.symbol, u.symbol);
+        try testing.expectEqualStrings(x.timing, u.timing);
+        try testing.expectEqual(x.token, u.token);
+        try testing.expectEqual(x.word_end, u.word_end);
+        try testing.expectEqual(x.a, u.char_a);
+        try testing.expectEqual(x.b, u.char_b);
+    }
+}
+
+fn eqlSpans(want: []const u8, got: []const plan.Span) !void {
+    var it = std.mem.splitScalar(u8, want, ';');
+    var i: usize = 0;
+    while (it.next()) |s| : (i += 1) {
+        if (s.len == 0) continue;
+        if (i >= got.len) return error.TestUnexpectedResult;
+        var f = std.mem.splitScalar(u8, s, ':');
+        try testing.expectEqual(try std.fmt.parseInt(usize, f.next() orelse return error.BadFixture, 10), got[i].a);
+        try testing.expectEqual(try std.fmt.parseInt(usize, f.next() orelse return error.BadFixture, 10), got[i].b);
+    }
+    try testing.expectEqual(got.len, i);
+}
+
+fn eqlPauses(want: []const u8, got: []const plan.Pause) !void {
+    var it = std.mem.splitScalar(u8, want, ';');
+    var i: usize = 0;
+    while (it.next()) |p| : (i += 1) {
+        if (p.len == 0) continue;
+        if (i >= got.len) return error.TestUnexpectedResult;
+        var f = std.mem.splitScalar(u8, p, ':');
+        try testing.expectEqual(try std.fmt.parseInt(usize, f.next() orelse return error.BadFixture, 10), got[i].pos);
+        try testing.expectEqual(try std.fmt.parseFloat(f64, f.next() orelse return error.BadFixture), got[i].seconds);
+    }
+    try testing.expectEqual(got.len, i);
+}
+
+fn env(name: [:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name.ptr) orelse return null;
+    return std.mem.span(raw);
+}
+
+fn eqlIds(want: []const std.json.Value, got: []const u32) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |x, id| try testing.expectEqual(@as(u32, @intCast(x.integer)), id);
+}

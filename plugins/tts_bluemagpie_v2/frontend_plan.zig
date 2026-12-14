@@ -19,6 +19,8 @@ const plan = @import("engine_plan.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Error = error{
+    /// The markup left nothing to speak (the reference's `Unsupported('no speakable text')`, `engine.py:955-956`).
+    NoSpeakableText,
     OutOfMemory,
     BadUtf8,
     /// A span or pause outside the text it belongs to.
@@ -270,6 +272,8 @@ pub fn layout(
         try segs.append(aa, .{ .start = an.start, .window = window });
         try seg_pos.append(aa, an.pos);
     }
+    // `no speakable text` (`engine.py:955-956`): an anchored or punctuation-only text can plan to nothing.
+    if (cuts.len == 0) return error.NoSpeakableText;
     if (anchors.len == 0 or anchors[0].pos > cuts[0].a) {
         const start: ?f64 = if (duration != null or anchors.len > 0) 0.0 else null;
         const window: ?f64 = if (anchors.len > 0) anchors[0].start else duration;
@@ -594,6 +598,14 @@ const fxm = @import("fixture.zig");
 fn fixturePath() ?[:0]const u8 {
     const raw = std.c.getenv("BLUEMAGPIE_V2_FRONTEND_FIXTURE") orelse return null;
     return std.mem.span(raw);
+}
+
+test "tts_bluemagpie_v2 frontend_plan: an anchored text with nothing to speak is refused, not indexed" {
+    var diag: control.Diag = .{};
+    defer diag.deinit(testing.allocator);
+    var parsed = try control.parse(testing.allocator, "{@0-1s}!!!", .{ .latin = true, .diag = &diag });
+    defer parsed.deinit();
+    try testing.expectError(error.NoSpeakableText, layout(testing.allocator, parsed.text, parsed.spans, parsed.pauses, parsed.anchors, 60, null));
 }
 
 test "tts_bluemagpie_v2 frontend_plan: the tag, the Tâi-lô marker and the symbol fallbacks" {
