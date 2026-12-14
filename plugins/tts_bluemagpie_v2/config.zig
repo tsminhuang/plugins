@@ -23,6 +23,7 @@ comptime {
     _ = @import("timing_plan.zig");
     _ = @import("watermark_plan.zig");
     _ = @import("heads_plan.zig");
+    _ = @import("control.zig");
 }
 
 pub const sample_rate = 16000;
