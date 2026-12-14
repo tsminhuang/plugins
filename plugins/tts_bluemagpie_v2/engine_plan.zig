@@ -67,57 +67,127 @@ pub const rec_preset = "pristine";
 
 // ── the seeded stream ──
 
-/// PCG64, XSL RR 128/64 — the stream `numpy.random.PCG64` names. `init` seeds it from one 64-bit word the way a
-/// `torch.Generator().manual_seed(seed)` call takes one, through SplitMix64 for the 128-bit state and the stream
-/// increment; the fixture's Python mirror does the same integer arithmetic.
+/// `torch.Generator(device='cpu')` — Mersenne Twister 19937 as `ATen/core/MT19937RNGEngine.h:132-206` implements it
+/// (32-bit words, `left_`/`next_` cursor, the 624-word twist) — and `torch.randn` over float32 as
+/// `ATen/native/cpu/DistributionTemplates.h:169-235` fills it. Bit-exact against torch 2.15 on this machine, which is
+/// what `tools/fixtures_rng.py` records.
+///
+/// Every draw of the reference's request path is a *fresh* generator over a contiguous float32 tensor, in this order
+/// of the request:
+///
+///   anchor voice (`no_reference='anchor'`, `engine.py:977`): `chunk(chunks[0].text, …, seed)`, so the renderer's
+///     noise is `randn((1, T, 32), manual_seed(seed))` (`engine.py:879`, or `:861` through `sample_scaled`; `:915` in
+///     `chunk_stream`) — the embedding it yields drives the plan and the audio of every chunk.
+///   voice prior (`'prior'`, `engine.py:283` → `voice_prior.py:63-64`): `randn((1, 192), manual_seed(seed % 2**31))
+///     * temperature`.
+///   each chunk (`engine.py:1053`): the same `randn((1, T_k, 32), manual_seed(seed + 7919*k))`; `T_k` is the chunk's
+///     latent frames, so the length is known before the draw and the stream always starts at word 0.
+///   the sampled timing model only (`timing_flow`, `engine.py:725` → `timing_flow.py:64`): `randn((1, n_ids, 2),
+///     manual_seed(timing_seed * 1000003 + crc32(text) % 1000003))`; the v7 regression draws nothing.
+///
+/// The kernel: a tensor of 16 or more elements takes `normal_fill` — every uniform first (24 bits from one word,
+/// `TransformationHelper.h:85-90`), then Box-Muller in place over 16-element blocks as pairs `(j, j + 8)`; when the
+/// count is not a multiple of 16 the *last* 16 elements are redrawn from fresh uniforms and transformed again. Fewer
+/// than 16 take the per-element `normal_distribution<double>` (`DistributionsHelper.h:173-198`): two 53-bit uniforms
+/// per pair, `sqrt(-2 * log1p(-u2))`, `2*pi*u1`, the sine cached in the generator for the next element.
 pub const Rng = struct {
-    state: u128,
-    inc: u128,
+    st: [624]u32,
+    left: i32,
+    next: usize,
+    cached: ?f64,
 
-    const mult: u128 = 47026247687942121848144207491837523525;
-
-    fn splitMix64(x: u64) u64 {
-        var z: u64 = x +% 0x9E3779B97F4A7C15;
-        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
-        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
-        return z ^ (z >> 31);
-    }
+    const matrix_a: u32 = 0x9908b0df;
 
     pub fn init(seed: u64) Rng {
-        const lo = splitMix64(seed ^ 0xD1B54A32D192ED03);
-        const hi = splitMix64(seed +% 0x8CB92BA72F3D8DD7);
-        var r = Rng{ .state = (@as(u128, hi) << 64) | lo, .inc = 0 };
-        const ilo = splitMix64(seed +% 0xA0761D6478BD642F);
-        const ihi = splitMix64(seed ^ 0xE7037ED1A0B428DB);
-        r.inc = ((@as(u128, ihi) << 64) | ilo) | 1;
-        _ = r.nextU64(); // the first raw state is the seed's image; the first draw is one step on
+        var r = Rng{ .st = undefined, .left = 1, .next = 0, .cached = null };
+        r.st[0] = @truncate(seed);
+        var j: usize = 1;
+        while (j < 624) : (j += 1) {
+            const prev = r.st[j - 1];
+            r.st[j] = 1812433253 *% (prev ^ (prev >> 30)) +% @as(u32, @intCast(j));
+        }
         return r;
     }
 
-    pub fn nextU64(r: *Rng) u64 {
-        const old = r.state;
-        r.state = old *% mult +% r.inc;
-        const high: u64 = @truncate(old >> 64);
-        const rot: u7 = @truncate(old >> 122);
-        return std.math.rotr(u64, high, rot);
+    fn twist(u: u32, v: u32) u32 {
+        return ((u & 0x80000000) | (v & 0x7fffffff)) >> 1 ^ (if (v & 1 != 0) matrix_a else 0);
     }
 
-    /// `next_double`: the top 53 bits over 2**53, in (0, 1).
-    pub fn uniform(r: *Rng) f64 {
-        const u: f64 = @floatFromInt(r.nextU64() >> 11);
-        return (u + 0.5) * 0x1.0p-53;
+    fn nextState(r: *Rng) void {
+        var p: usize = 0;
+        r.left = 624;
+        r.next = 0;
+        while (p < 624 - 397) : (p += 1) r.st[p] = r.st[p + 397] ^ twist(r.st[p], r.st[p + 1]);
+        while (p < 623) : (p += 1) r.st[p] = r.st[p + 397 - 624] ^ twist(r.st[p], r.st[p + 1]);
+        r.st[623] = r.st[396] ^ twist(r.st[623], r.st[0]);
     }
 
-    /// One standard normal in f64 (Box-Muller, no cache), as torch's `randn` hands the models a float32.
-    pub fn normalF32(r: *Rng) f32 {
-        const a1 = r.uniform();
-        const a2 = r.uniform();
-        const radius = @sqrt(-2.0 * @log(a1));
-        return @floatCast(radius * @cos(2.0 * std.math.pi * a2));
+    pub fn nextU32(r: *Rng) u32 {
+        r.left -= 1;
+        if (r.left == 0) r.nextState();
+        var y = r.st[r.next];
+        r.next += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680;
+        y ^= (y << 15) & 0xefc60000;
+        y ^= y >> 18;
+        return y;
     }
 
+    /// `uniform_real<float>`: the low 24 bits over 2**24 (`CPUGeneratorImpl::random`).
+    pub fn uniformF32(r: *Rng) f32 {
+        const x: f32 = @floatFromInt(r.nextU32() & 0xffffff);
+        return x * 0x1.0p-24;
+    }
+
+    /// `uniform_real<double>`: `random64` joins two words and keeps 53 bits.
+    pub fn uniformF64(r: *Rng) f64 {
+        const v = (@as(u64, r.nextU32()) << 32) | r.nextU32();
+        const u: f64 = @floatFromInt(v & ((@as(u64, 1) << 53) - 1));
+        return u * 0x1.0p-53;
+    }
+
+    /// One `normal_fill` block of 16 in place: `u1 = 1 - data[j]` (a uniform in (0, 1]) feeds `log`, `data[j + 8]` the angle.
+    fn boxMuller16(data: *[16]f32) void {
+        for (0..8) |j| {
+            const lo: f32 = 1.0 - data[j];
+            const hi = data[j + 8];
+            const radius: f32 = @sqrt(@as(f32, -2.0) * @log(lo));
+            const theta: f32 = @floatCast(2.0 * std.math.pi * @as(f64, hi)); // `2.0f * c10::pi<double> * u2` is double
+            data[j] = radius * @cos(theta);
+            data[j + 8] = radius * @sin(theta);
+        }
+    }
+
+    /// `normal_distribution<double>`'s pair, the second value kept for the next element.
+    fn boxMullerPair(r: *Rng) f32 {
+        const a1 = r.uniformF64();
+        const a2 = r.uniformF64();
+        const radius = @sqrt(-2.0 * std.math.log1p(-a2));
+        const theta = 2.0 * std.math.pi * a1;
+        r.cached = radius * @sin(theta);
+        return @floatCast(radius * @cos(theta));
+    }
+
+    /// `torch.randn(out.len, generator=Generator(cpu).manual_seed(seed))` into a contiguous float32 buffer.
     pub fn fill(r: *Rng, out: []f32) void {
-        for (out) |*v| v.* = r.normalF32();
+        if (out.len < 16) {
+            for (out) |*v| {
+                if (r.cached) |x| {
+                    v.* = @floatCast(x);
+                    r.cached = null;
+                } else v.* = r.boxMullerPair();
+            }
+            return;
+        }
+        for (out) |*v| v.* = r.uniformF32();
+        var i: usize = 0;
+        while (i < out.len - 15) : (i += 16) boxMuller16(out[i..][0..16]);
+        if (out.len % 16 != 0) { // the last 16 are redrawn, not reused (`DistributionTemplates.h:190-196`)
+            const at = out.len - 16;
+            for (out[at..]) |*v| v.* = r.uniformF32();
+            boxMuller16(out[at..][0..16]);
+        }
     }
 };
 
@@ -494,16 +564,21 @@ fn floats(a: Allocator, v: std.json.Value) ![]const f32 {
     return t.data;
 }
 
-test "tts_bluemagpie_v2 engine_plan: the seeded stream is the fixture's draws" {
-    const path = fixturePath() orelse return error.SkipZigTest;
+/// `tools/fixtures_rng.py`: torch's own draws, not a mirror of this file (`CLAUDE.md` rule 8).
+fn rngFixturePath() ?[:0]const u8 {
+    return ops_fixture.fixturePath("RNG");
+}
+
+test "tts_bluemagpie_v2 engine_plan: the noise is torch's CPU stream, bit for bit" {
+    const path = rngFixturePath() orelse return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var fx = try ops_fixture.Fixture.open(a, path);
     defer fx.deinit();
-    const rng = try field(fx.root, "rng");
+    var cases: usize = 0;
     var worst: f32 = 0;
-    for (try items(rng, "cases")) |case| {
+    for (try items(fx.root, "cases")) |case| {
         const seed: u64 = @intFromFloat(try numberOf(case, "seed"));
         const count: usize = @intFromFloat(try numberOf(case, "count"));
         const want = try floats(a, try field(case, "normal"));
@@ -512,11 +587,21 @@ test "tts_bluemagpie_v2 engine_plan: the seeded stream is the fixture's draws" {
         r.fill(got);
         try testing.expectEqual(want.len, got.len);
         const d = ops_fixture.maxAbs(got, want);
-        std.debug.print("[engine_plan] rng seed {d} {d}: max|d| {e:.3} (peak {d:.3})\n", .{ seed, count, d, ops_fixture.peak(want) });
-        try testing.expect(d <= 2e-6); // one f32 ulp of a unit-variance normal, for a 1-ulp f64 difference in cos/log
         worst = @max(worst, d);
+        try testing.expect(d <= 2e-6);
+        cases += 1;
     }
-    try testing.expect(worst >= 0);
+    for (try items(fx.root, "uniforms")) |u| {
+        const seed: u64 = @intFromFloat(try numberOf(u, "seed"));
+        const singles = try floats(a, try field(u, "float32"));
+        const doubles = try items(u, "float64");
+        var r = Rng.init(seed);
+        for (singles) |want| try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(r.uniformF32())));
+        r = Rng.init(seed);
+        for (doubles) |v| try testing.expectEqual(v.float, r.uniformF64());
+    }
+    std.debug.print("[engine_plan] rng: {d} cases, max|d| {e:.3} (uniforms bit-exact)\n", .{ cases, worst });
+    try testing.expectEqual(@as(usize, 28), cases);
     try testing.expectEqual(@as(u32, 0xCBF43926), crc32("123456789"));
     try testing.expectEqual(@as(u64, 0), seedTiming("") % 1);
 }
