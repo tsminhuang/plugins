@@ -144,7 +144,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const a = std.heap.c_allocator;
     const argv = init.args.vector;
     if (argv.len < 3) {
-        std.debug.print("usage: measure-request <pack dir> <units> [duration s]\n", .{});
+        std.debug.print("usage: measure-request <pack dir> <units> [duration s] [steps] [cfg] [rate] [none|prior|anchor]\n", .{});
         return error.BadArgs;
     }
     const dir = std.mem.span(argv[1]);
@@ -156,6 +156,41 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.debug.print("duration must be a number\n", .{});
         return error.BadArgs;
     }) else null;
+    // The body's settings, so two rows can be shown to differ by content or not at all: the flow sampler's working set
+    // was suspected of scaling with the step count, which only an explicit body can settle.
+    const arg_u32 = struct {
+        fn of(v: ?[*:0]const u8, fallback: u32) !u32 {
+            const s = v orelse return fallback;
+            return std.fmt.parseInt(u32, std.mem.span(s), 10);
+        }
+    }.of;
+    const arg_f64 = struct {
+        fn of(v: ?[*:0]const u8, fallback: f64) !f64 {
+            const s = v orelse return fallback;
+            return std.fmt.parseFloat(f64, std.mem.span(s));
+        }
+    }.of;
+    const arg_steps: ?u32 = if (argv.len > 4) (arg_u32(argv[4], 0) catch {
+        std.debug.print("steps must be an integer\n", .{});
+        return error.BadArgs;
+    }) else null;
+    const arg_cfg: ?f64 = if (argv.len > 5) (arg_f64(argv[5], 0) catch {
+        std.debug.print("cfg must be a number\n", .{});
+        return error.BadArgs;
+    }) else null;
+    const arg_rate: ?f64 = if (argv.len > 6) (arg_f64(argv[6], 0) catch {
+        std.debug.print("rate must be a number\n", .{});
+        return error.BadArgs;
+    }) else null;
+    const arg_voice: ?request.VoiceSource = blk: {
+        if (argv.len <= 7) break :blk null;
+        const s = std.mem.span(argv[7]);
+        if (std.mem.eql(u8, s, "none")) break :blk .none;
+        if (std.mem.eql(u8, s, "prior")) break :blk .prior;
+        if (std.mem.eql(u8, s, "anchor")) break :blk .anchor;
+        std.debug.print("voice must be none, prior or anchor\n", .{});
+        return error.BadArgs;
+    };
     const io = std.Io.Threaded.global_single_threaded.io();
     const fixture_env = std.c.getenv("BLUEMAGPIE_V2_ENGINE_FIXTURE") orelse {
         std.debug.print("BLUEMAGPIE_V2_ENGINE_FIXTURE is not set\n", .{});
@@ -297,7 +332,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .elasticity = &elasticity,
     });
     defer eng.deinit();
-    const body = request.Body{ .text = text, .seed = seed, .steps = steps, .cfg = cfg_scale, .rate = rate, .voice_source = .none, .duration = want_dur };
+    // The fixture's recorded body unless an argument overrides it, so a row states exactly what it rendered.
+    const b_steps = arg_steps orelse steps;
+    const b_cfg = arg_cfg orelse cfg_scale;
+    const b_rate = arg_rate orelse rate;
+    const b_voice = arg_voice orelse .none;
+    const body = request.Body{ .text = text, .seed = seed, .steps = b_steps, .cfg = @floatCast(b_cfg), .rate = b_rate, .voice_source = b_voice, .duration = want_dur };
 
     // 2 warm-ups, then 5 runs; the row reported is the median-wall run
     const Run = struct { wall: f64, stages: Stages, samples: usize, bill: engine.Bill, cache: usize, active: usize, peak_stage: []const u8 };
@@ -336,8 +376,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     const audio = @as(f64, @floatFromInt(samples)) / 16000.0;
     const rss = std.posix.getrusage(std.posix.rusage.SELF).maxrss;
-    std.debug.print("RESULT {{\"units\":{d},\"samples\":{d},\"audio_s\":{d:.3},\"mlx_peak\":{d},\"peak_stage\":\"{s}\",\"mlx_cache_after\":{d},\"mlx_active_after\":{d},\"rss_peak\":{d},\"wall_ms\":{d:.1},\"bill\":{{\"decode\":{d},\"total\":{d}}}}}\n", .{
-        n_units, samples,       audio,       mlx_peak,   mid.peak_stage, cache_after, active_after,
-        rss,     median * 1000, bill.decode, bill.total,
+    std.debug.print("RESULT {{\"units\":{d},\"samples\":{d},\"audio_s\":{d:.3},\"mlx_peak\":{d},\"peak_stage\":\"{s}\",\"body\":{{\"steps\":{d},\"cfg\":{d:.2},\"rate\":{d:.2},\"voice\":\"{s}\",\"duration\":{d:.2}}},\"mlx_cache_after\":{d},\"mlx_active_after\":{d},\"rss_peak\":{d},\"wall_ms\":{d:.1},\"bill\":{{\"decode\":{d},\"total\":{d}}}}}\n", .{
+        n_units, samples,       audio,             mlx_peak,          mid.peak_stage, b_steps,
+        b_cfg,   b_rate,        @tagName(b_voice), want_dur orelse 0, cache_after,    active_after,
+        rss,     median * 1000, bill.decode,       bill.total,
     });
 }

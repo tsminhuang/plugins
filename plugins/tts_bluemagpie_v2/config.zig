@@ -619,6 +619,7 @@ const Hints = struct {
     max_chars: u64 = 60,
     chunks: u64 = 1,
     duration: ?f64 = null,
+    steps: u64 = 64, // `request.Limits.steps`, for a body that does not parse (caps.zig is not readable here)
     score_width: u32 = 1024,
     flow_width: u32 = 1024,
 };
@@ -632,6 +633,7 @@ fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
     const parsed = request.parse(&buf, body, .{});
     if (parsed.case == .ok) {
         h.duration = parsed.body.duration;
+        h.steps = parsed.body.steps;
         h.text_cp = std.unicode.utf8CountCodepoints(parsed.body.text) catch 0;
         h.max_chars = parsed.body.max_chars;
         if (parsed.body.description) |d| h.desc_cp = std.unicode.utf8CountCodepoints(d) catch 0;
@@ -689,19 +691,22 @@ fn requestBill(h: Hints) u64 {
     const latent = 6 * max_t * 32 * 4;
     const flow_constants = 2 * max_t * W * 4;
     const decode = 2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4;
-    // The request's working set above the loaded model, measured on the real pack with the flow sampler's and the
-    // decoder's fixes (`measure-request`, ReleaseFast, one chunk, cache cleared and peak reset, M1 Max 64 GiB):
-    // 1,352,491,816 B at 12,800 samples (0.80 s), 1,874,708,708 at 17,600 (1.10), 2,757,218,816 at 26,240 (1.64),
-    // 5,160,530,088 at 49,280 (3.08), 9,719,163,024 at 94,080 (5.88), 18,024,050,446 at 174,720 (10.92),
-    // 24,229,114,214 at 234,880 (14.68). The peak is linear in the chunk's audio and independent of its unit count
-    // (17 and 64 units at 3.08 s both 5.16 GB), 1.65..1.70 GB per second; 110,000 B per sample (1.76 GB/s) keeps 3.5%
-    // over the steepest run. The stage holding it is the flow sampler's `latent` to about 9 s, the decoder's `decoded`
-    // past that. It is the longest chunk's own audio, and no cap bounds that below the request's own time line: a
-    // protected span wraps the whole text into one chunk (`control.zig:740-756`).
-    const body_ws = 110_000 * ticks * 160;
+    // The request's working set above the loaded model, measured on the real pack (`measure-request`, ReleaseFast,
+    // Apple M1 Max 64 GiB, macOS 26.6.1, 2026-12-14) on the default body (steps 8, cfg 2.5, rate 1, no voice), one
+    // chunk, cache cleared and peak reset before each run: 1,352,491,816 B at 12,800 samples (0.80 s),
+    // 1,874,708,708 at 17,600 (1.10), 2,757,218,816 at 26,240 (1.64), 5,160,530,088 at 49,280 (3.08),
+    // 9,719,163,024 at 94,080 (5.88), 18,024,050,446 at 174,720 (10.92), 24,229,114,214 at 234,880 (14.68); linear in
+    // the chunk's audio and independent of its unit count (17 and 64 units at 3.08 s both 5.16 GB), 1.65..1.70 GB per
+    // second. The shares scale with the body's own `steps`: 17 units at 0.80 s took 1,353,299,448 B at 8 steps and
+    // 4,906,739,832 at 30, 0.164..0.211 GB per step per second. 14,000 B per step per sample (13,125 measured, 7%
+    // headroom) covers the caps' 64 steps as well as the default 8. The stage holding it is the flow sampler's
+    // `latent` to about 9 s and the decoder's `decoded` past that. It is the longest chunk's own audio, and no cap
+    // bounds that below the request's own time line: a protected span wraps the whole text into one chunk
+    // (`control.zig:740-756`).
+    const body_ws = 14_000 * h.steps * ticks * 160;
     // What grows with the whole request after the watermark's scope fix: on `measure-render`, 61.6 s in 20 chunks
-    // peaked at 2,341 MB (was 9,407 MB before the fix), so 0.038 GB per audio second; 2,500 B per sample (0.04 GB/s)
-    // keeps headroom. A 300 s request therefore reserves 12 GB here on top of its longest chunk.
+    // peaked at 2,341 MB (9,407 MB before the fix), 0.038 GB per audio second; 2,500 B per sample (0.04 GB/s) keeps
+    // headroom. A 300 s request reserves 12 GB here beside its longest chunk.
     const watermark = 2_500 * samples;
     const assembly = (samples + max_t * 320) * 4;
     // The front end keeps the prompt ids, the units and the markup per chunk: four bytes each, twice over for the
@@ -977,7 +982,7 @@ test "tts_bluemagpie_v2 config: the worst request the caps allow is billed to th
         6 * max_t * 32 * 4 +
         2 * max_t * 1024 * 4 +
         2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4 +
-        110_000 * 30000 * 160 +
+        14_000 * 8 * 30000 * 160 +
         (samples + max_t * 320) * 4 +
         2_500 * samples +
         (chunks * l_desc + l_text + max_u) * 4 * 2 +
