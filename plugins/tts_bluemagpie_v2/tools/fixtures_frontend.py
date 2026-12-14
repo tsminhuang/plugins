@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""The fixture of the front end: the reference's `_layout` and the front half of `_prepare`, exactly.
+
+    tools/fixtures_frontend.py <out directory> --bundle <pack directory> [--repo <checkout>] [--barbet <release>]
+
+`_layout` (`renderer-v5/engine.py:947-1006`) and `split_compounds` (`:426-431`) are compiled out of the reference's
+`engine.py` with `ast`; `_prepare` (`:663-801`) likewise, with one injected assignment that captures the per-chunk
+front-end values (`char_of`, `token`, `phones`, `tphones`, `lm_text`, the prompt ids and their shift). The pieces
+`_prepare` needs that are not front-end code are the reference's own where they are pure (`parse`, `split_spans`,
+`syllabify`, `unstressed`, `plan_chunk`, `sequence`, `controls`) and stubs where they are models (`self.tm`,
+`conditions_v2`): no speech weight is loaded, and the timing plan is zero, so the `total`/`ticks` fields are the only
+ones not comparable.
+
+The CS front end (`renderer-v6/frontend_cs.py`) is started the way `engine.py:285-306` starts it, in-process
+(`CSFrontend(spell_unknown=True)`, the serve path's setting), on a run directory built beside the output: the code is
+a copy of the checkout, the assets are links into `--bundle`, `scripts/install_assets.py` links them where the code
+reads them, and `tables/{mfa_asset_pins,pronunciation_memo,pron_stats}` come from the scratch Mandarin bundle whose
+front-end answers `mandarin.zig` replays (`/tmp/bm/v2/fe-bundle-mandarin`), so the two fixtures share one reference.
+
+The vocabulary is the engine's own expression (`engine.py:206`): `vocabulary_v6` over the bundle's
+`base/model_config.json`, with the stressed English rows and 200 unit rows its `renderer_config.json` asks for.
+
+    PYTHONPATH=/tmp/bm/v2/fst/venv/lib/python3.12/site-packages:/tmp/bm/v2/py-host:/tmp/bm/v2/py-pkuseg \
+        /tmp/bm/venv-convert/bin/python tools/fixtures_frontend.py /tmp/bm/v2/fx/frontend \
+        --bundle ~/tmp/bluemagpie-v2/torch
+    (the FST/pynini/pkuseg packages come from the front-end venv's site-packages, torch from venv-convert, and
+    jinja2/tokenizers from /tmp/bm/v2/py-host; `uv pip install --python /tmp/bm/v2/fst/venv/bin/python
+    --target /tmp/bm/v2/py-host jinja2 tokenizers` put the last two there)
+
+Writes `<out>/frontend.json`:
+
+    layout  [{text, max_chars, duration, chunks: [{text, lead, first, start, spans: [{a,b}], pauses: [[pos, sec]]}]}]
+            the Zig `frontend_plan.layout` comparison; byte offsets, `duration` null (a window needs the timing model)
+    prepare [{text, description, rate, max_chars, chunks: [{text, prompt_ids, shift, prefix_token, units: [{symbol,
+            timing, token, word_end, char_a, char_b}], spans, pauses, lead, first, start}]}]
+            the whole front end, for the live test that runs `frontend.planRequest`
+    raise   [{text, error}] the texts the reference refuses, by the exception's class name
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import importlib
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+SEED = 20261213
+SCRATCH_MANDARIN = Path("/tmp/bm/v2/fe-bundle-mandarin")
+
+
+# ── the run directory ──
+
+
+def run_dir(out: Path, repo: Path, bundle: Path, barbet: Path) -> Path:
+    """The checkout's code, the bundle's assets as links, and the assets installed where the code reads them."""
+    run = out / "ref"
+    run.mkdir(parents=True, exist_ok=True)
+    for name in ("renderer-v2", "renderer-v4", "renderer-v5", "renderer-v6", "nan", "reading", "decoder", "scripts"):
+        dst = run / name
+        if not dst.exists():
+            shutil.copytree(repo / name, dst, ignore=shutil.ignore_patterns("__pycache__", "models", "data"))
+    b = run / "bundle"
+    b.mkdir(exist_ok=True)
+    for sub in ("tables", "third_party"):
+        (b / sub).mkdir(exist_ok=True)
+        for src in (bundle / sub).iterdir():
+            if src.is_file() or src.is_dir():
+                link = b / sub / src.name
+                if not link.exists():
+                    link.symlink_to(src)
+    for name in ("g2p_en.pt", "number_reading_head.pt", "codec128_normalization.pt"):
+        if (bundle / name).exists():
+            (b / name).unlink(missing_ok=True)
+            (b / name).symlink_to(bundle / name)
+    for name in ("mfa_asset_pins.json", "pronunciation_memo.json", "pron_stats.json"):
+        (b / "tables" / name).unlink(missing_ok=True)
+        (b / "tables" / name).symlink_to(SCRATCH_MANDARIN / "tables" / name)
+    (b / "third_party" / "mfa_mandarin").unlink(missing_ok=True)
+    (b / "third_party" / "mfa_mandarin").symlink_to(SCRATCH_MANDARIN / "third_party" / "mfa_mandarin")
+    (run / "assets").mkdir(exist_ok=True)
+    (run / "assets" / "BlueMagpie-TTS-v2").unlink(missing_ok=True)
+    (run / "assets" / "BlueMagpie-TTS-v2").symlink_to(b)
+    (run / "assets" / "barbet-1b-structured-sft").unlink(missing_ok=True)
+    (run / "assets" / "barbet-1b-structured-sft").symlink_to(barbet)
+    os.environ["AF_BUNDLE"] = str(b)
+    os.environ["AF_TEXT_LM"] = str(barbet)
+    if not (run / "renderer-v6" / "models" / "cmudict.dict").exists():
+        import subprocess
+
+        subprocess.run([sys.executable, str(run / "scripts" / "install_assets.py"), "--bundle", str(b)],
+                       check=True, capture_output=True)
+    return run
+
+
+def reference(run: Path):
+    """The reference modules the compiled methods read, plus the CS front end's template and tokenizer."""
+    import importlib.machinery
+    import types
+
+    for stub in ("soundfile", "soxr", "onnxruntime", "librosa"):
+        if stub not in sys.modules:
+            m = types.ModuleType(stub)
+            m.__spec__ = importlib.machinery.ModuleSpec(stub, None)
+            m.__path__ = []
+            sys.modules[stub] = m
+    for p in (run / "renderer-v6", run / "renderer-v5", run / "renderer-v4", run / "renderer-v2"):
+        sys.path.insert(0, str(p))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import control
+    import english_stress
+    import english_g2p
+    import frontend_cs
+    import prosody
+    import timing
+
+    fe = frontend_cs.CSFrontend(spell_unknown=True)
+    return dict(control=control, stress=english_stress, g2p=english_g2p, fe=fe,
+                prosody=prosody, timing=timing)
+
+
+# ── the compiled methods ──
+
+
+CAPTURE = """        self._capture = dict(char_of=char_of, token=token, phones=phones, tphones=tphones, lm_text=lm_text,
+                            shift_tok=shift_tok, ids=ids, words=f['words'], prefix_token=f['prefix_token'])"""
+
+
+def methods(repo: Path, mods) -> dict:
+    """`_layout`, `_prepare` and `split_compounds`, compiled from `engine.py` with the capture injected, plus the
+    constants they close over."""
+    tree = ast.parse((repo / "renderer-v5" / "engine.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Engine")
+    funcs = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+    prep = funcs["_prepare"]
+    cap_node = ast.parse(CAPTURE.strip()).body[0]
+
+    def splice(block) -> bool:
+        for i, stmt in enumerate(block):
+            if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "s" for t in stmt.targets) and isinstance(stmt.value, ast.Call) \
+                    and getattr(stmt.value.func, "id", "") == "sequence":
+                block.insert(i + 1, cap_node)
+                return True
+        for stmt in block:
+            for field, value in ast.iter_fields(stmt):
+                if isinstance(value, list) and value and isinstance(value[0], ast.stmt) and splice(value):
+                    return True
+                if isinstance(value, ast.stmt) and hasattr(value, "body"):
+                    if splice(value.body):
+                        return True
+        return False
+
+    assert splice(prep.body), "the units block was not found in _prepare"
+
+    wanted = {"LAYOUT": funcs["_layout"], "SPLIT": funcs["split_compounds"], "PREPARE": prep}
+    consts = {"END_PAUSE", "END_PAUSE_NAN", "END_FADE", "END_RELEASE", "NAN_TAG", "SPOKEN", "PUNCT", "TL_MARK"}
+    kbody = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = []
+            for t in node.targets:
+                names += [t] if isinstance(t, ast.Name) else [x for x in getattr(t, "elts", []) if isinstance(x, ast.Name)]
+            if any(t.id in consts for t in names):
+                kbody.append(node)
+                for t in names:
+                    if t.id in consts:
+                        wanted[t.id] = node
+    ns = {
+        "np": mods["np"], "torch": mods["torch"], "re": re, "zlib": __import__("zlib"), "os": os, "sys": sys,
+        "SIL": mods["timing"].SIL,
+        "parse": mods["control"].parse, "split_spans": mods["control"].split_spans,
+        "plan_chunk": mods["control"].plan_chunk, "syllabify": mods["prosody"].syllabify,
+        "unstressed": mods["stress"].base, "sequence": mods["timing"].sequence, "controls": mods["controls"],
+        "Unsupported": mods["control"].MarkupError, "conditions_v2": mods["conditions_v2"],
+        "replace": mods["replace"], "with_rec": mods["with_rec"], "tail_weights": mods["tail_weights"],
+        "torch": mods["torch"],
+    }
+    # the engine's own module-level constants (`re` is all `SPOKEN`/`PUNCT`/`TL_MARK` need)
+    kns = {"re": re}
+    exec(compile(ast.Module(body=kbody, type_ignores=[]), "engine.py", "exec"), kns)
+    for name in consts:
+        if name in kns:
+            ns[name] = kns[name]
+    # the reference's own fade helpers, compiled by the engine fixture's builder
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location("fixtures_engine", Path(__file__).resolve().parent / "fixtures_engine.py")
+    fe_mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(fe_mod)
+    fns, _lock = fe_mod.engine_functions(repo)
+    ns.update({k: v for k, v in fns.items() if not k.startswith("__")})
+    # the functions close over each other by name; `_layout` calls `self.split_compounds` and `self._prepare`
+    for key in ("SPLIT", "LAYOUT", "PREPARE"):
+        exec(compile(ast.Module(body=[wanted[key]], type_ignores=[]), "engine.py", "exec"), ns)
+    return ns
+
+
+def vocabulary_v6(repo: Path) -> dict:
+    """`model_v6.vocabulary_v6` and the tables it closes over, compiled out of the module: importing it loads
+    `model_v4` and with it the speech package."""
+    import english
+    import english_stress
+
+    tree = ast.parse((repo / "renderer-v6" / "model_v6.py").read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "vocabulary_v6")
+    en = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "EN_VOWELS" for t in node.targets):
+            en = node
+    ns = {"SYMBOLS": english.SYMBOLS, "STRESS_SYMBOLS": english_stress.STRESS_SYMBOLS}
+    if en is not None:
+        exec(compile(ast.Module(body=[en], type_ignores=[]), "model_v6.py", "exec"), ns)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "model_v6.py", "exec"), ns)
+    ns.setdefault("EN_VOWELS", english.VOWELS)
+    return ns
+
+
+# ── the reference object the compiled methods run on ──
+
+
+class Stub:
+    """What a model would answer, for the uniforms of the front half: the timing plan (zeros) and the style
+    conditions (unused shapes)."""
+
+    class Plan:
+        def plan(self, b, rate=1.0, temperature=0.0, generator=None):
+            import numpy as np
+            import torch
+
+            n = b["ids"].shape[1]
+            return (torch.zeros(1, n, dtype=torch.long), torch.zeros(1, n, dtype=torch.long))
+
+    class Cond:
+        hard = None
+        context = None
+
+    def __init__(self):
+        import torch
+
+        self.hard = torch.zeros(1, 1, 1)
+        self.context = torch.zeros(1, 1, 1)
+
+
+def build(run: Path, mods, repo: Path, bundle: Path):
+    import torch
+
+    v6 = vocabulary_v6(mods["repo"])
+    base = json.loads((bundle / "base" / "model_config.json").read_text())["phone_vocabulary"]
+    args = json.loads((bundle / "renderer_config.json").read_text())["args"]
+    units = int(args.get("nan_units", 0))
+    stress = bool(args.get("en_stress")) or units > 0
+    vocab = v6["vocabulary_v6"](base, stress=stress, units=units)
+    vowels = mods["prosody"].vowel_set([s for s in vocab if not s.startswith("en_")]) | {
+        s for s in vocab if s.startswith("en_") and mods["stress"].base(s)[3:] in v6["EN_VOWELS"]}
+    stats = json.loads((bundle / "tables" / "phone_stats.json").read_text())["phones"]
+    elasticity = {p: float(min(max(stats[p][2], 0.4), 1.5)) if p in stats else 1.0 for p in vocab}
+    fe = mods["fe"]
+
+    class Ref:
+        pass
+
+    r = Ref()
+    r.dev = "cpu"
+    r.vocab = vocab
+    r.tvocab = vocab
+    r.vowels = vowels
+    r.elasticity = elasticity
+    r.tl_base = {}
+    r.tl_ok = False
+    r.tl_tag = None
+    r.nan_mode = False
+    r.nan_base = "zh"
+    r.english = True
+    r.number_reader = lambda: None
+    r.nan_numerals = lambda t: t
+    r.lex = mods["stress"].StressLexicon()
+    r.reader = mods["g2p"].Reader(model=True)
+    r.split_words = True
+    r.has_stress = True
+    r.has_tempo = False
+    r.timing_flow = False
+    r.spread = 1.0
+    r.en_pauses = "keep"
+    r.auto_prominence = 0.0
+    r.anchor = False
+    r.has_known = False
+    r.rec = None
+    r.tail_guidance = None
+    r.prior = None
+    r.tm = Stub.Plan()
+    r.system = Stub()
+    r.cam = lambda y: None
+    r.prominence = lambda phones, syl_of, d: __import__("numpy").zeros(len(phones), bool)
+    r.fe_cache = {}
+
+    def frontend(text, overrides=()):
+        key = (text, json.dumps(overrides, ensure_ascii=False))
+        if key not in r.fe_cache:
+            r.fe_cache[key] = fe(text, overrides)
+        return r.fe_cache[key]
+
+    tmpl, tok = fe.f.template, fe.f.native_tokenizer
+
+    def render_ids(messages):
+        return tok.encode(tmpl.render(messages=messages, add_generation_prompt=True, bos_token="<s>", eos_token="</s>"),
+                          add_special_tokens=False).ids
+
+    r.frontend = frontend
+    r.render_ids = render_ids
+    r.states = lambda ids: torch.zeros(len(ids), 1536)
+    r.zh_text = lambda text: text
+    r.end_ticks = lambda: None
+    return r
+
+
+# ── the corpus ──
+
+LAYOUT = [
+    ("你好世界", 60), ("你好，世界。", 60), ("今天天氣很好，我們去公園散步吧。", 60), ("臺灣的夜市很有名，小吃種類很多。", 60),
+    ("他說話的速度[快]{x1.5}，我聽不清楚。", 60), ("停頓[停]{0.8s}一下再說。", 60),
+    ("這句要強調[非]{!}常重要。", 60), ("[行]{hang2 重}這個字有兩個讀音。", 60),
+    ("中華民國一一三年十月十日", 60), ("abcdefghijklmnopqrstuvwxyz", 8), ("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 5),
+    ("我喜歡吃蘋果香蕉和橘子", 5), ("他說：「今天不上班。」", 60), ("嗯，好的！", 60),
+    ("一二三四五六七八九十", 4), ("這是一段沒有任何標點的很長的中文句子用來測試切分是否正確", 6),
+    ("Mixed 中文 and English words 在一起", 7), ("餒餒餒，這個字很少見。", 60),
+    ("[你好]{ni3 hao3}世界", 60), ("學而時習之，不亦說乎？", 60), ("長江後浪推前浪，一代新人換舊人。", 60),
+    ("請把門關上，謝謝。", 60), ("下雨了，記得帶傘。", 60), ("我們明天見。", 60),
+    ("這是一部很好看的電影。", 60), ("我每天早上六點起床。", 60), ("他最喜歡的顏色是藍色。", 60),
+    ("手機沒電了，怎麼辦？", 60), ("請稍等一下", 3), ("台灣大學資訊工程學系", 4),
+    ("風吹過稻田，發出沙沙的聲音。", 60), ("小孩子在公園裡玩耍。", 60),
+]
+
+
+def layout_cases(ref, run: Path, mods) -> list:
+    out = []
+    for text, max_chars in LAYOUT:
+        chunks, segs, _emb, _src = ref._layout(text, None, None, 0, 8, 2.5, 1.0, max_chars, "none", None, None, "auto")
+        P = mods["control"].parse(text, True, None, None)
+        rec = []
+        for c in chunks:
+            a, b = c["a"], c["b"]
+            base = len(P.text[:a].encode())
+            ctl = c["ctl"]
+            spans = [dict(a=len(P.text[:max(s["a"], a)].encode()) - base,
+                          b=len(P.text[:min(s["b"], b)].encode()) - base) for s in ctl["spans"]]
+            pauses = [[len(P.text[:max(0, p)].encode()) - base, sec] for p, sec in ctl["pauses"]]
+            seg = segs[c["seg"]]
+            rec.append(dict(text=c["text"], lead=ctl.get("lead"), first=bool(c["first"]),
+                            start=seg["start"], spans=spans, pauses=pauses))
+        out.append(dict(text=text, max_chars=max_chars, duration=None, chunks=rec))
+    return out
+
+
+PREPARE = [
+    ("你好世界", None), ("你好，世界。", None), ("今天天氣很好，我們去公園散步吧。", None),
+    ("臺灣的夜市很有名，小吃種類很多。", None), ("他說話的速度[快]{x1.5}，我聽不清楚。", None),
+    ("停頓[停]{0.8s}一下再說。", None), ("這句要強調[非]{!}常重要。", None),
+    ("[行]{hang2 重}這個字有兩個讀音。", None), ("[你好]{ni3 hao3}世界", None),
+    ("我喜歡吃蘋果香蕉和橘子", None), ("他說：「今天不上班。」", None), ("嗯，好的！", None),
+    ("中華民國一一三年十月十日", None), ("請把門關上，謝謝。", None), ("下雨了，記得帶傘。", None),
+    ("hello", None), ("hello world", None), ("Hello World", None), ("the quick brown fox jumps over the lazy dog", None),
+    ("I love you", None), ("openai", None), ("ChatGPT", None), ("nvidia", None), ("kubernetes", None),
+    ("我先用 Python 寫一個 script", None), ("這個 API 的 latency 很高", None), ("請 install 這個 package", None),
+    ("GPU 的記憶體不夠", None), ("hello 世界", None), ("這是一部很好看的電影。", "低沉的女聲"),
+    ("我們明天見。", "輕快的男聲"), ("請稍等一下", "溫柔的女聲"),
+    ("長江後浪推前浪，一代新人換舊人。", None), ("學而時習之，不亦說乎？", None),
+    ("手機沒電了，怎麼辦？", None), ("小孩子在公園裡玩耍。", None), ("風吹過稻田，發出沙沙的聲音。", None),
+    ("我最喜歡的顏色是藍色。", None), ("每天早上六點起床。", None), ("台灣大學資訊工程學系", None),
+    ("abcdefghijklmnopqrstuvwxyz", None), ("ABCDEFGHIJKLMNOPQRSTUVWXYZ", None), ("abc123", None),
+    ("ok", None), ("yes no maybe", None), ("a b c d e f", None), ("x", None),
+    ("你好 hello 世界 world", None), ("3.14", None), ("100%", None), ("一二三四五", None),
+    ("嗯嗯嗯", None), ("哈哈哈哈哈", None), ("謝謝你", None), ("不客氣", None), ("對不起", None),
+    ("沒關係", None), ("再見", None), ("早安", None), ("晚安", None), ("生日快樂", None),
+    ("新年快樂", None), ("恭喜發財", None), ("紅包拿來", None), ("吃飽了嗎", None), ("我吃飽了", None),
+    ("你叫什麼名字", None), ("我叫小明", None), ("這多少錢", None), ("太貴了吧", None), ("便宜一點", None),
+    ("我要這個", None), ("不要那個", None), ("走吧", None), ("等一下", None), ("快一點", None),
+    ("慢慢來", None), ("小心", None), ("危險", None), ("注意安全", None), ("路上小心", None),
+
+    # English of both stress outcomes: a dictionary word whose primary stress the lexicon restates, a word the
+    # cascade reads by rules (no stress row), and words the G2P reader answers for (extra / voted / split).
+    ("dictionary", None), ("computer", None), ("beautiful", None), ("university", None), ("information", None),
+    ("photograph", None), ("understand", None), ("development", None), ("experience", None), ("environment", None),
+    ("pretrain", None), ("fine-tune", None), ("open-source", None), ("state-of-the-art", None),
+    ("TensorFlow", None), ("PyTorch", None), ("JavaScript", None), ("Wi-Fi", None), ("iPhone", None),
+    ("McDonald", None), ("blueprint", None), ("bookkeeper", None), ("rainbow", None), ("sunflower", None),
+    ("maplestory", None), ("zzzyxw", None), ("qwerty", None), ("xyzzy", None), ("google", None),
+    # multi-chunk (max_chars small): the layout split, each chunk's words, tokens and units
+    ("我喜歡吃蘋果香蕉和橘子", None, 4), ("今天天氣很好，我們去公園散步吧。", None, 5),
+    ("這是一部很好看的電影。", None, 3), ("台灣大學資訊工程學系", None, 4),
+    ("hello world this is a long english sentence", None, 10),
+    ("我先用 Python 寫一個 script 然後再 debug", None, 6),
+    # every markup attribute, on a word and on a phrase
+    ("這句話要念得[慢]{0.5s}一點。", None), ("[重要]{!}的事情要先說。", None),
+    ("[非常]{!!}感謝你的幫忙。", None), ("請[重複]{chong2 fu4}一次。", None),
+    ("這個字念[行]{hang2}。", None), ("[便當]{=飯包}很好吃。", None),
+    ("[台灣]{tai2 wan1}很美。", None), ("[你]{ni3}[好]{hao3}", None),
+    # punctuation and whitespace the parser folds
+    ("你好！！", None), ("真的嗎？？", None), ("嗯……好吧。", None), ("一二三。四五六。", None),
+    ("  前面有空白", None), ("後面有空白  ", None), ("中間    很多空白", None),
+    ("《書名》與「引號」", None), ("（括號）裡的文字", None), ("3C 產品", None),
+    # Mandarin phrases of one to six words
+    ("早安您好", None), ("今天星期幾", None), ("現在幾點", None), ("天氣如何", None),
+    ("你從哪裡來", None), ("我從台北來", None), ("這是我的名片", None), ("請多多指教", None),
+    ("歡迎光臨", None), ("請問洗手間在哪裡", None), ("直走然後左轉", None), ("大概五分鐘", None),
+    ("總共多少錢", None), ("可以刷卡嗎", None), ("我要結帳", None), ("謝謝惠顧", None),
+    ("請慢用", None), ("味道不錯", None), ("我有點餓", None), ("一起去吃飯", None),
+    ("明天見", None), ("後會有期", None), ("保持聯絡", None), ("祝你順利", None),
+    ("生日快樂", None), ("恭喜恭喜", None), ("新年新希望", None), ("歲歲平安", None),
+    # a description in each of the three shapes
+    ("你好", ""), ("你好", "a calm male voice"), ("你好", "沉穩的男聲，語速偏慢"),
+]
+
+
+def prepare_cases(ref, run: Path, mods, sil) -> list:
+    out = []
+    for case in PREPARE:
+        text, desc = case[0], case[1]
+        max_chars = case[2] if len(case) > 2 else 60
+        try:
+            chunks, segs, _emb, _src = ref._layout(text, desc, None, 0, 8, 2.5, 1.0, max_chars, "none", None, None, "auto")
+        except Exception:
+            continue
+        recs = []
+        for c in chunks:
+            info, _rb, _cond, _un = ref._prepare(c["text"], desc, None, 1.0, c["ctl"], c.get("total"), "fill")
+            cap = ref._capture
+            P = mods["control"].parse(text, True, None, None)
+            a = c["a"]
+            base = len(P.text[:a].encode())
+            spans = [dict(a=len(P.text[:max(s["a"], a)].encode()) - base,
+                          b=len(P.text[:min(s["b"], a + len(c["text"]))].encode()) - base) for s in c["ctl"]["spans"]]
+            pauses = [[len(P.text[:max(0, p)].encode()) - base, sec] for p, sec in c["ctl"]["pauses"]]
+            tok = [int(t) for t in cap["token"]]
+            char_of = [(len(P.text[:x].encode()) - base, len(P.text[:y].encode()) - base) for x, y in cap["char_of"]]
+            units = []
+            phone_units = [u for u in info["units"] if u[0] != sil]
+            for k, (sym, _dur, _stress, _ch) in enumerate(phone_units):
+                units.append(dict(symbol=sym, timing=cap["tphones"][k], token=tok[k],
+                                  word_end=(k + 1 == len(tok) or tok[k + 1] != tok[k]),
+                                  char_a=char_of[k][0], char_b=char_of[k][1]))
+            seg = segs[c["seg"]]
+            recs.append(dict(text=c["text"], prompt_ids=[int(x) for x in cap["ids"]], shift=int(cap["shift_tok"]),
+                             prefix_token=int(cap["prefix_token"]),
+                             lm_text=cap["lm_text"], units=units, spans=spans, pauses=pauses,
+                             lead=c["ctl"].get("lead"), first=bool(c["first"]), start=seg["start"]))
+        out.append(dict(text=text, description=desc, rate=1.0, max_chars=max_chars, chunks=recs))
+    return out
+
+
+RAISES = ["", "   ", "[停]{bogus}", "hello [x]{bad=1}", "\u0000"]
+
+
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--bundle", type=Path, default=Path.home() / "tmp/bluemagpie-v2/torch")
+    ap.add_argument("--barbet", type=Path, default=Path.home() / "tmp/bluemagpie-v2/barbet")
+    ap.add_argument("--repo", type=Path, default=Path.home() / "tmp/bluemagpie-v2/repo")
+    a = ap.parse_args(argv)
+    out = a.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    run = run_dir(out, a.repo.resolve(), a.bundle.resolve(), a.barbet.resolve())
+
+    import numpy as np
+    import torch
+
+    mods = reference(run)
+    mods.update(np=np, torch=torch, repo=a.repo.resolve())
+    def replace(obj, **kw):
+        for k, v in kw.items():
+            setattr(obj, k, v)
+        return obj
+
+    mods["replace"] = replace
+    mods["conditions_v2"] = lambda system, rb: Stub()
+    # gen_v5.controls only turns the unit list into tensors neither stub reads; the units are captured instead.
+    mods["controls"] = lambda units, vocab, dev: {}
+    mods["with_rec"] = lambda cond, *rec: cond
+    mods["tail_weights"] = lambda units, frames, sec: np.zeros(frames, np.float32)
+    ns = methods(a.repo.resolve(), mods)
+    ref = build(run, mods, a.bundle.resolve(), a.bundle.resolve())
+    ref._layout = ns["_layout"].__get__(ref)
+    ref._prepare = ns["_prepare"].__get__(ref)
+    ref.split_compounds = ns["split_compounds"].__get__(ref)
+
+    doc = dict(reference=dict(commit="458703a485", python=sys.version.split()[0]),
+               vocabulary=dict(rows=len(ref.vocab), units=int(json.loads((a.bundle / "renderer_config.json").read_text())["args"].get("nan_units", 0))),
+               layout=layout_cases(ref, run, mods), prepare=prepare_cases(ref, run, mods, ns["SIL"]), raises=[])
+    for text in RAISES:
+        try:
+            ref._layout(text, None, None, 0, 8, 2.5, 1.0, 60, "none", None, None, "auto")
+            doc["raises"].append(dict(text=text, error=None))
+        except Exception as exc:  # the reference's own class name
+            doc["raises"].append(dict(text=text, error=type(exc).__name__))
+    (out / "frontend.json").write_text(json.dumps(doc, ensure_ascii=False))
+    print(f"[frontend] {len(doc['layout'])} layout cases, {len(doc['prepare'])} prepare texts, "
+          f"{sum(len(c['chunks']) for c in doc['prepare'])} chunks, {len(doc['raises'])} refusals -> {out / 'frontend.json'}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
