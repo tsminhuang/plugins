@@ -589,6 +589,7 @@ pub fn assemble(
 // ── tests ──
 
 const testing = std.testing;
+const fxm = @import("fixture.zig");
 
 fn fixturePath() ?[:0]const u8 {
     const raw = std.c.getenv("BLUEMAGPIE_V2_FRONTEND_FIXTURE") orelse return null;
@@ -675,15 +676,9 @@ test "tts_bluemagpie_v2 frontend_plan: assemble maps words to phones, characters
 test "tts_bluemagpie_v2 frontend_plan: the layout is the fixture's" {
     const path = fixturePath() orelse return error.SkipZigTest;
     const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
-    defer file.close(io);
-    var rb: [1 << 16]u8 = undefined;
-    var rs = file.reader(io, &rb);
-    const body = try rs.interface.allocRemaining(a, .limited(64 << 20));
-    defer a.free(body);
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
-    const cases = root.object.get("layout").?.array.items;
+    var fixture = try fxm.Fixture.open(a, path);
+    defer fixture.deinit();
+    const cases = (try fxm.Fixture.at(fixture.root, "layout")).array.items;
     try testing.expect(cases.len >= 30);
     for (cases) |case| {
         const text = case.object.get("text").?.string;
