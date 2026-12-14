@@ -105,17 +105,17 @@ Hardware: Apple M1 Max, 64 GiB, macOS 26. ReleaseFast build. Pack: the V2 MLX pa
 `OpenFormosa/BlueMagpie-TTS-v2`, 56 files, 4,791,632,103 bytes on disk. Each row is one request
 through the plugin's own `load` then `step`, at the default voice; the default body is 8 steps and
 `cfg` 2.5. The peak is MLX's during `step` above the 2.38 GB that stay resident after the load, and
-the bill is what the plugin reports for the request. One run per row, except `你好`, eight.
+the bill is what the plugin reports for the request. One run per row.
 
 | Request | Audio | Step wall | MLX peak | Bill |
 |---|---|---|---|---|
-| `你好` | 16,000 samples, 1.00 s | 0.78 to 1.04 s | 2.54 GB | 2.955 GB |
-| `你好`, `"no_reference":"prior"` | 15,040 samples, 0.94 s | 1.57 s | 2.50 GB | 2.955 GB |
-| 40 characters | 136,960 samples, 8.56 s | 2.90 s | 4.38 GB | 7.378 GB |
-| `台` 100 times | 216,320 samples, 13.52 s | 3.60 s | 4.41 GB | 10.266 GB |
-| 420 characters | 1,572,480 samples, 98.28 s | 13.6 s | 6.00 GB | 14.747 GB |
-| 400 characters, `max_chars` 200, `steps` 30 | 874,880 samples, 54.68 s | 39.6 s | 8.90 GB | 28.803 GB |
-| 1000 characters, `max_chars` 200, `steps` 30 | 2,187,200 samples, 136.70 s | 79.2 s | 8.90 GB | 37.205 GB |
+| `你好` | 16,000 samples, 1.00 s | 0.83 s | 2.54 GB | 2.955 GB |
+| `你好`, `"no_reference":"prior"` | 15,040 samples, 0.94 s | 0.68 s | 2.50 GB | 2.955 GB |
+| 40 characters | 136,960 samples, 8.56 s | 2.43 s | 4.38 GB | 7.378 GB |
+| `台` 100 times | 216,320 samples, 13.52 s | 3.37 s | 4.41 GB | 10.266 GB |
+| 420 characters | 1,572,480 samples, 98.28 s | 14.1 s | 6.00 GB | 14.747 GB |
+| 400 characters, `max_chars` 200, `steps` 30 | 874,880 samples, 54.68 s | 30.0 s | 8.90 GB | 28.803 GB |
+| 1000 characters, `max_chars` 200, `steps` 30 | 2,187,200 samples, 136.70 s | 63.0 s | 8.90 GB | 37.205 GB |
 
 The 40-character text is `今天天氣真好，我們一起去公園散步，然後回家吃晚餐，再看一部電影，最後早點休息吧。`;
 the other long rows repeat a short phrase up to their length. Every row's peak is under its bill:
@@ -125,18 +125,18 @@ is refused before any GPU work: the 420-character row under an 8 GB grant answer
 "the request is past this machine's memory", with the log line `request: needs 14747301680 B, the
 machine grants 8388608000 B`. The grant is the machine's `gpu_working_set`.
 
-The load bills 5,026,513,127 B and takes 0.91 s (905 to 909 ms through the plugin's `load`, three
-runs). From 40 characters up, the default body takes 0.14 to 0.34 s of wall per audio second; with
-`steps` 30 and 200-character chunks, 0.58 to 0.72 s. `zig build measure-step -Doptimize=ReleaseFast`
+The load bills 5,026,513,127 B and takes 0.95 to 1.24 s (949 to 1242 ms through the plugin's `load`,
+eight runs). From 40 characters up, the default body takes 0.14 to 0.28 s of wall per audio second;
+with `steps` 30 and 200-character chunks, 0.46 to 0.55 s. `zig build measure-step -Doptimize=ReleaseFast`
 builds `zig-out/bin/measure-step`; `measure-step <pack dir> <body json> [grant MiB]` prints one row.
 
-Through `mlx-serve` 26.12.2 with the plugin installed, the same requests answer in 1.20 s (`你好`)
-and 2.35 s (the 40-character text), HTTP overhead and the WAV included. Whisper large-v3-turbo (mlx)
-reads back ten WAVs the server returned: the six Mandarin lines with 3 of 85 characters otherwise
-(the first syllable of one, and a Taiwanese word inside a Mandarin sentence) and the English line
-exactly. Three lines are not scored: the two all-Taiwanese ones (`t_tag_short`, `t_tag_long`) and
-`tailo`, whose one Taiwanese word Whisper writes as `大家好`. It writes Taiwanese as Mandarin
-sound-alikes or paraphrases.
+Through `mlx-serve` 26.12.4 with the plugin installed, the first request after the load answers in
+0.84 s (`你好`, 1.00 s of audio), the same request again in 0.52 s, and the 40-character text in
+2.10 s (8.56 s of audio), HTTP overhead and the WAV included. Whisper large-v3-turbo (mlx) reads
+back the WAVs the server returned: the five Mandarin lines with 2 of 83 characters otherwise (a
+Taiwanese word inside a Mandarin sentence, heard as two other characters) and the English line
+exactly. The Taiwanese lines are not scored: Whisper writes Taiwanese as Mandarin sound-alikes or
+paraphrases.
 
 Parity with the torch reference (`OpenFormosa/BlueMagpie-TTS-v2` at `458703a`, run on the CPU), as
 the maximum absolute difference on the fixtures of real weights: timing head 6.2e-6, score encoder
