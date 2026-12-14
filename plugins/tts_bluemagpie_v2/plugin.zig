@@ -467,7 +467,7 @@ fn step(env: *anyopaque, req: *const abi.Request, progress: *const abi.Progress)
         return refuse(err);
     };
     log.info("[tts_bluemagpie_v2] rendered {d} samples in {d} samples' time; peak bill {d} B", .{ samples.items.len, samples.items.len, result.bill.total });
-    encodeWav(aa, e, samples.items) catch |err| {
+    encodeWav(e.a, e, samples.items) catch |err| {
         log.err("[tts_bluemagpie_v2] wav: {s}", .{@errorName(err)});
         return req.refuseFmt(.failed, "the waveform does not encode", "the waveform does not encode: {s}", .{@errorName(err)});
     };

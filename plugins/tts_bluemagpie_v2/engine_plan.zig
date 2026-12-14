@@ -338,6 +338,9 @@ pub const Pause = struct { pos: u32, seconds: f64 };
 /// belongs to it, and where it starts on the timeline (`_layout`, `engine.py:947-1006`).
 pub const Chunk = struct {
     /// The chunk's text, the source span `P.text[a:b]` (`engine.py:960`); the timing flow's seed reads it (`:725`).
+    /// `units` carries no silence rows: the reference's `_prepare` inserts a `<silence>` unit for the leading pause
+    /// and after every phone with one (`renderer-v5/engine.py:769-774`), while the engine plans that silence from the
+    /// chunk's own plan (`engine.py:988-1002`, `control.plan_chunk`), so one row per phone is the whole contract.
     text: []const u8,
     /// The chat prompt's token ids, `render_ids` of `engine.py:687-695`.
     prompt_ids: []const u32 = &.{},

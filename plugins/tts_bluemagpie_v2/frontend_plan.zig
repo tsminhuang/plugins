@@ -531,9 +531,11 @@ pub fn assemble(
     }
 
     for (words) |w| {
-        if (w.span[0] >= w.span[1] or w.span[1] > text.len) return error.BadLayout;
-        const ca = offs.cpAt(w.span[0]) orelse return error.BadLayout;
-        const cb = offs.cpAt(w.span[1]) orelse return error.BadLayout;
+        // `Word.span` is code points (`engine.py:704`, `tokens_plan.bind`); every byte offset below comes from
+        // `Offsets.byteAt`, never from `cpAt` (which is byte -> code point).
+        if (w.span[0] >= w.span[1] or w.span[1] > offs.count()) return error.BadLayout;
+        const ca = w.span[0];
+        const cb = w.span[1];
         var chars: std.ArrayList(usize) = .empty;
         defer chars.deinit(a);
         for (spoken_list.items) |cp| {
@@ -564,8 +566,8 @@ pub fn assemble(
                 char_a = offs.byteAt(cp);
                 char_b = offs.byteAt(cp + 1);
             } else {
-                char_a = w.span[0];
-                char_b = w.span[1];
+                char_a = offs.byteAt(w.span[0]);
+                char_b = offs.byteAt(w.span[1]);
             }
             try out.append(a, .{
                 .symbol = symbol,
@@ -649,7 +651,7 @@ test "tts_bluemagpie_v2 frontend_plan: assemble maps words to phones, characters
     }
     const vowels = [_][]const u8{"i˨˩˦"};
     const words = [_]Word{
-        .{ .span = .{ 0, 3 }, .phones = &.{ "n", "i˨˩˦" }, .token = 4 },
+        .{ .span = .{ 0, 1 }, .phones = &.{ "n", "i˨˩˦" }, .token = 4 },
     };
     var assembly = try assemble(a, "你", &words, &vowels, &renderer, &timing);
     defer assembly.deinit();
@@ -661,11 +663,11 @@ test "tts_bluemagpie_v2 frontend_plan: assemble maps words to phones, characters
     try testing.expectEqual(@as(u32, 3), assembly.units[1].char_b);
 
     // A sandhi row the renderer lacks falls back to its plain row; a phone neither has is refused.
-    const word2 = [_]Word{.{ .span = .{ 0, 3 }, .phones = &.{"n"}, .token = 1 }};
+    const word2 = [_]Word{.{ .span = .{ 0, 1 }, .phones = &.{"n"}, .token = 1 }};
     var one = try assemble(a, "你", &word2, &vowels, &renderer, &timing);
     defer one.deinit();
     try testing.expectEqualStrings("n", one.units[0].symbol);
-    const bad = [_]Word{.{ .span = .{ 0, 3 }, .phones = &.{"q"}, .token = 1 }};
+    const bad = [_]Word{.{ .span = .{ 0, 1 }, .phones = &.{"q"}, .token = 1 }};
     try testing.expectError(error.UnknownUnit, assemble(a, "你", &bad, &vowels, &renderer, &timing));
 }
 
@@ -708,7 +710,11 @@ test "tts_bluemagpie_v2 frontend_plan: the layout is the fixture's" {
             try testing.expectEqualStrings(ws, got.text);
             const wlead = w.object.get("lead");
             try testing.expectEqual(@as(?u32, if (wlead != null and wlead.? != .null) @intCast(wlead.?.integer) else null), got.lead);
-            const wfirst = w.object.get("first").?.integer != 0;
+            const wfirst = switch (w.object.get("first").?) {
+                .bool => |b| b,
+                .integer => |i| i != 0,
+                else => return error.BadFixture,
+            };
             try testing.expectEqual(wfirst, got.first);
             const wstart = w.object.get("start");
             const start: ?f64 = if (wstart != null and wstart.? != .null) wstart.?.float else null;
