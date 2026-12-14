@@ -181,7 +181,10 @@ pub const Flow = struct {
         }
         var style = try g.broadcast(try f.tensor("flow.style_null"), &sh);
         if (c.style) |e| {
-            const h = try f.project(g, "flow.style_in.1", try f.normalize(g, "flow.style_in.0", e), true);
+            // `conditions.style.reshape(b, -1)` (`model_v2.py:59`): the style is `[B, 2, 1536]` from the engine and
+            // one 3072-wide vector to the flow.
+            const flat = try g.reshape(e, &.{ @intCast(b), -1 });
+            const h = try f.project(g, "flow.style_in.1", try f.normalize(g, "flow.style_in.0", flat), true);
             const o = try f.project(g, "flow.style_in.3", try g.silu(h), true);
             style = if (c.style_mask) |m| try g.where(try positive(g, m), o, style) else o;
         }
