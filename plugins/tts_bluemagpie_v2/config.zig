@@ -24,6 +24,7 @@ comptime {
     _ = @import("watermark_plan.zig");
     _ = @import("heads_plan.zig");
     _ = @import("control.zig");
+    _ = @import("pkuseg.zig");
 }
 
 pub const sample_rate = 16000;
