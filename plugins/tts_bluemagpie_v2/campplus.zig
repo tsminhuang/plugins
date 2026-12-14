@@ -677,30 +677,36 @@ test "tts_bluemagpie_v2 campplus: the encoder matches onnxruntime stage by stage
 // return, so the geometry has to own the names a forward looks up. The pack's real chunk waveforms come from the
 // reference beside the engine fixture: `wav_anchor` is a first chunk (3.08 s, rendered once with no voice and then
 // embedded, `engine.py:970-977`), `wav_long` is that chunk four times over (12.3 s, near the default `max_chars` 60).
+// `tools/fixtures_campplus.py --engine <an engine fixture's engine.json>` writes them; `live-real-weights.env` points
+// `BLUEMAGPIE_V2_CAMPPLUS_FIXTURE` at that directory, and a fixture from before that run skips this test.
 test "tts_bluemagpie_v2 campplus: the geometry outlives its fixture, and a real chunk embeds" {
     const path = ops.fixturePath("CAMPPLUS") orelse return error.SkipZigTest;
     const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
     var fx = try ops.Fixture.open(a, path);
+    var fx_open = true;
+    // The fixture holds the whole pack's waveforms: every exit after the read frees it, the skip below included.
+    defer if (fx_open) fx.deinit();
+    if (!hasAnchorCases(&fx)) return error.SkipZigTest;
     const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadFixture;
-    const wname = try a.dupe(u8, try fx.text(null, "weights"));
-    defer a.free(wname);
-    var geo = try geometry(a, &fx);
-    defer geo.deinit(a);
+    const wname = try aa.dupe(u8, try fx.text(null, "weights"));
+    var geo = try geometry(aa, &fx);
+    defer geo.deinit(aa);
 
     const labels = [_][]const u8{ "anchor", "long" };
     var wavs: [labels.len][]f32 = undefined;
     var wants: [labels.len][]f32 = undefined;
     var key: [64]u8 = undefined;
     for (labels, 0..) |label, i| {
-        wavs[i] = try a.dupe(f32, (try fx.tensor("inputs", try fmt(&key, "wav_{s}", .{label}))).data);
-        wants[i] = try a.dupe(f32, (try fx.tensor("outputs", try fmt(&key, "embedding_{s}", .{label}))).data);
+        wavs[i] = try aa.dupe(f32, (try fx.tensor("inputs", try fmt(&key, "wav_{s}", .{label}))).data);
+        wants[i] = try aa.dupe(f32, (try fx.tensor("outputs", try fmt(&key, "embedding_{s}", .{label}))).data);
     }
-    defer for (wavs) |w| a.free(w);
-    defer for (wants) |w| a.free(w);
-
     // The fixture dies here, as it does when `campplusGeometry` returns; then the load allocates the tables it keeps,
     // which is where the freed sidecar's arena gets handed out again.
     fx.deinit();
+    fx_open = false;
     {
         const churn = try a.alloc(u8, 16 << 20);
         defer a.free(churn);
@@ -722,4 +728,27 @@ test "tts_bluemagpie_v2 campplus: the geometry outlives its fixture, and a real 
         defer a.free(got);
         try report(label, got, wants[i], 1e-5);
     }
+}
+
+/// Whether `--engine` recorded the two real chunks (a fixture from before that run has only `w0…`).
+fn hasAnchorCases(fx: *const ops.Fixture) bool {
+    const want = [_]struct { section: []const u8, name: []const u8 }{
+        .{ .section = "inputs", .name = "wav_anchor" },
+        .{ .section = "inputs", .name = "wav_long" },
+        .{ .section = "outputs", .name = "embedding_anchor" },
+        .{ .section = "outputs", .name = "embedding_long" },
+    };
+    inline for (want) |w| {
+        const obj = switch (fx.root) {
+            .object => |o| o,
+            else => return false,
+        };
+        const sec = obj.get(w.section) orelse return false;
+        const entries = switch (sec) {
+            .object => |o| o,
+            else => return false,
+        };
+        if (entries.get(w.name) == null) return false;
+    }
+    return true;
 }
