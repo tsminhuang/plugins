@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const fixture = @import("fixture.zig");
+const ods = @import("taiwanese_ods.zig");
 
 pub const Error = error{ OutOfMemory, BadTable, BadSpan, BadUtf8, NoReading, NoTranslation };
 
@@ -67,9 +68,29 @@ pub const Phones = struct {
     }
 };
 
-/// `nan_u%03d` of a row number (200 .. 419).
+/// `nan_u%03d` of a row number (200 .. 419). No formatter: this runs once per symbol of every request.
 pub fn rowId(row: u16, buf: *[8]u8) []const u8 {
-    return std.fmt.bufPrint(buf, "nan_u{d:0>3}", .{row}) catch unreachable;
+    buf[0] = 'n';
+    buf[1] = 'a';
+    buf[2] = 'n';
+    buf[3] = '_';
+    buf[4] = 'u';
+    buf[5] = '0' + @as(u8, @intCast(row / 100));
+    buf[6] = '0' + @as(u8, @intCast((row / 10) % 10));
+    buf[7] = '0' + @as(u8, @intCast(row % 10));
+    return buf[0..8];
+}
+
+/// The name of a symbol, assembled from its pieces (`tl_`, the vowel, `~`, the tone, `s`).
+fn partName(p: *Part, pieces: []const []const u8) bool {
+    var n: usize = 0;
+    for (pieces) |s| {
+        if (n + s.len > p.name.len) return false;
+        @memcpy(p.name[n..][0..s.len], s);
+        n += s.len;
+    }
+    p.len = @intCast(n);
+    return true;
 }
 
 const Seg = struct { kind: Kind, text: []const u8 };
@@ -185,7 +206,7 @@ pub fn phones(syllable: []const u8, joined: bool) ?Phones {
         const idx = indexOf(&INITIALS, p.ini) orelse return null;
         plain = @intCast(idx);
         var part = Part{ .kind = .initial, .row = row_base + plain };
-        part.len = @intCast((std.fmt.bufPrint(part.name[0..], "tl_{s}", .{p.ini}) catch return null).len);
+        if (!partName(&part, &.{ "tl_", p.ini })) return null;
         out.parts[out.len] = part;
         out.len += 1;
     }
@@ -196,21 +217,19 @@ pub fn phones(syllable: []const u8, joined: bool) ?Phones {
             .vowel => {
                 const vi: u16 = @intCast(indexOf(&VOWELS, s.text) orelse return null);
                 plain = 17 + (vi * 2 + @as(u16, if (p.nasal) 1 else 0)) * 7 + tone_idx;
-                if (p.nasal) {
-                    part.len = @intCast((std.fmt.bufPrint(part.name[0..], "tl_{s}~{c}{s}", .{ s.text, tone, if (joined) "s" else "" }) catch return null).len);
-                } else {
-                    part.len = @intCast((std.fmt.bufPrint(part.name[0..], "tl_{s}{c}{s}", .{ s.text, tone, if (joined) "s" else "" }) catch return null).len);
-                }
+                const tb = [1]u8{tone};
+                if (!partName(&part, &.{ "tl_", s.text, if (p.nasal) "~" else "", &tb, if (joined) "s" else "" })) return null;
             },
             .syllabic => {
                 const si: u16 = if (std.mem.eql(u8, s.text, "m")) 0 else 1;
                 plain = 101 + si * 7 + tone_idx;
-                part.len = @intCast((std.fmt.bufPrint(part.name[0..], "tl_{s}{c}{s}", .{ s.text, tone, if (joined) "s" else "" }) catch return null).len);
+                const tb = [1]u8{tone};
+                if (!partName(&part, &.{ "tl_", s.text, &tb, if (joined) "s" else "" })) return null;
             },
             .coda => {
                 const ci: u16 = @intCast(indexOf(&CODAS, s.text) orelse return null);
                 plain = 115 + ci;
-                part.len = @intCast((std.fmt.bufPrint(part.name[0..], "tl_{s}c", .{s.text}) catch return null).len);
+                if (!partName(&part, &.{ "tl_", s.text, "c" })) return null;
             },
             .initial => unreachable,
         }
@@ -505,83 +524,6 @@ const Table = struct {
     }
 };
 
-/// The place table: `magic`, u32 version, u32 count; per character: u16 length, character, u8 rows; per row:
-/// u8 pairs, and each pair u8 place index (the order of `PLACES`) and u16 length + syllable.
-const Accents = struct {
-    bytes: []const u8,
-    offs: []const u32,
-    count: u32,
-
-    fn load(a: std.mem.Allocator, dir: []const u8) Error!Accents {
-        const magic = "BMACCENT";
-        const trailer = "TNECCAMM";
-        const bytes = try readFile(a, dir, "accent_regions.bin");
-        errdefer a.free(bytes);
-        if (bytes.len < 24) return error.BadTable;
-        if (!std.mem.eql(u8, bytes[0..8], magic)) return error.BadTable;
-        if (std.mem.readInt(u32, bytes[8..12], .little) != 1) return error.BadTable;
-        const count = std.mem.readInt(u32, bytes[12..16], .little);
-        if (!std.mem.eql(u8, bytes[bytes.len - 8 ..], trailer)) return error.BadTable;
-        const offs = try a.alloc(u32, @as(usize, count) + 1);
-        errdefer a.free(offs);
-        var p: usize = 16;
-        var prev: []const u8 = "";
-        var k: usize = 0;
-        while (k < count) : (k += 1) {
-            offs[k] = @intCast(p);
-            if (p + 2 > bytes.len - 8) return error.BadTable;
-            const cl = std.mem.readInt(u16, bytes[p..][0..2], .little);
-            p += 2;
-            if (p + cl + 1 > bytes.len - 8 or cl == 0) return error.BadTable;
-            const ch = bytes[p..][0..cl];
-            if (k > 0 and std.mem.order(u8, prev, ch) != .lt) return error.BadTable;
-            prev = ch;
-            p += cl;
-            const nrows = bytes[p];
-            p += 1;
-            if (nrows == 0) return error.BadTable;
-            var r: usize = 0;
-            while (r < nrows) : (r += 1) {
-                if (p + 1 > bytes.len - 8) return error.BadTable;
-                const npairs = bytes[p];
-                p += 1;
-                if (npairs == 0) return error.BadTable;
-                var q: usize = 0;
-                while (q < npairs) : (q += 1) {
-                    if (p + 3 > bytes.len - 8) return error.BadTable;
-                    const place = bytes[p];
-                    const sl = std.mem.readInt(u16, bytes[p + 1 ..][0..2], .little);
-                    p += 3;
-                    if (place >= PLACES.len or sl == 0 or p + sl > bytes.len - 8) return error.BadTable;
-                    if (phones(bytes[p..][0..sl], false) == null) return error.BadTable;
-                    p += sl;
-                }
-            }
-        }
-        offs[count] = @intCast(p);
-        if (p != bytes.len - 8) return error.BadTable;
-        return .{ .bytes = bytes, .offs = offs, .count = count };
-    }
-
-    /// The rows of a character: a slice of the packed record, parsed by `reading`.
-    fn find(self: *const Accents, ch: []const u8) ?[]const u8 {
-        var lo: usize = 0;
-        var hi: usize = self.count;
-        while (lo < hi) {
-            const mid = (lo + hi) / 2;
-            const p: usize = self.offs[mid];
-            const cl = std.mem.readInt(u16, self.bytes[p..][0..2], .little);
-            const key = self.bytes[p + 2 ..][0..cl];
-            switch (std.mem.order(u8, key, ch)) {
-                .lt => lo = mid + 1,
-                .gt => hi = mid,
-                .eq => return self.bytes[p + 2 + cl .. self.offs[mid + 1]],
-            }
-        }
-        return null;
-    }
-};
-
 fn readFile(a: std.mem.Allocator, dir: []const u8, name: []const u8) Error![]u8 {
     var buf: [4096]u8 = undefined;
     const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch return error.BadTable;
@@ -596,6 +538,25 @@ fn readFile(a: std.mem.Allocator, dir: []const u8, name: []const u8) Error![]u8 
 // ── accents (nan/accent.py, nan/accent_region.py) ──
 
 pub const PLACES = [_][]const u8{ "鹿港", "三峽", "臺北", "宜蘭", "臺南", "高雄", "金門", "馬公", "新竹", "臺中" };
+
+/// The accent table's types: a place (index in `PLACES`) and its reading of a character.
+pub const Pair = struct { place: u8, syl: []const u8 };
+pub const Region = struct { ch: []const u8, rows: []const []const Pair };
+
+/// The rows of a character, from the sorted regions (`taiwanese_ods.zig`).
+fn findRegion(list: []const Region, ch: []const u8) ?[]const []const Pair {
+    var lo: usize = 0;
+    var hi: usize = list.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        switch (std.mem.order(u8, list[mid].ch, ch)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return list[mid].rows,
+        }
+    }
+    return null;
+}
 
 /// `accent_region.ALIAS` (accent_region.py:24-26): places the dictionary does not list, mapped by hand.
 const ALIAS = [_]struct { from: []const u8, to: []const u8 }{
@@ -976,26 +937,14 @@ pub fn placeOf(a: std.mem.Allocator, description: []const u8) Error!PlaceResult 
 
 /// `accent_region.reading` (accent_region.py:90-100): the table's reading for the place when a row of the
 /// character carries the ordinary reading, else the two general rules of the place's accent type.
-fn accentReading(self: *const Accents, a: std.mem.Allocator, ch: []const u8, syl: []const u8, place: []const u8) Error![]const u8 {
-    if (self.find(ch)) |rows| {
-        var p: usize = 0;
-        const nrows = rows[p];
-        p += 1;
-        var r: usize = 0;
-        while (r < nrows) : (r += 1) {
-            const npairs = rows[p];
-            p += 1;
+fn accentReading(a: std.mem.Allocator, front: *const Frontend, ch: []const u8, syl: []const u8, place: []const u8) Error![]const u8 {
+    if (findRegion(front.regions, ch)) |rows| {
+        for (rows) |row| {
             var found_syl = false;
             var found_place: ?[]const u8 = null;
-            var q: usize = 0;
-            while (q < npairs) : (q += 1) {
-                const pl = rows[p];
-                const sl = std.mem.readInt(u16, rows[p + 1 ..][0..2], .little);
-                p += 3;
-                const s = rows[p..][0..sl];
-                if (std.mem.eql(u8, s, syl)) found_syl = true;
-                if (std.mem.eql(u8, PLACES[pl], place)) found_place = s;
-                p += sl;
+            for (row) |q| {
+                if (std.mem.eql(u8, q.syl, syl)) found_syl = true;
+                if (std.mem.eql(u8, PLACES[q.place], place)) found_place = q.syl;
             }
             if (found_syl and found_place != null) return found_place.?;
         }
@@ -1024,14 +973,14 @@ pub const Result = struct {
     }
 };
 
-/// The tables, loaded once: the reading table (`tables/han2tl.json`), the word list (`tables/tl_words.json`),
-/// the place accents (`nan/models/accent_regions.json`) and the translation cache (`tables/zh2tw.json`), each a
-/// sorted binary table of the pack (`tools/pack_taiwanese.py`).
+/// The tables, loaded once: the reading table, the word list and the translation cache (`tables/*.json`), each a
+/// sorted binary table of the pack (`tools/pack_taiwanese.py`), and the place accents, built from the dictionary's
+/// own `tables/kautian.ods` (`taiwanese_ods.zig`, the reference's `nan/accent_region.py:41-73`).
 pub const Frontend = struct {
     arena: std.heap.ArenaAllocator,
     han2tl: Table,
     words: Table,
-    accents: Accents,
+    regions: []const Region,
     zh2tw: Table,
 
     pub fn load(a: std.mem.Allocator, dir: []const u8) Error!Frontend {
@@ -1040,9 +989,11 @@ pub const Frontend = struct {
         const aa = arena.allocator();
         const han2tl = try Table.load(aa, dir, "han2tl.bin", "BMHAN2TL", "LTH2NAMB");
         const words = try Table.load(aa, dir, "tl_words.bin", "BMTAILOW", "WOLIATMB");
-        const accents = try Accents.load(aa, dir);
+        var buf: [4096]u8 = undefined;
+        const ods_path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, "kautian.ods" }) catch return error.BadTable;
+        const regions = try ods.regions(aa, .{ .path = ods_path });
         const zh2tw = try Table.load(aa, dir, "zh2tw.bin", "BMZH2TW1", "1WT2HZMB");
-        return .{ .arena = arena, .han2tl = han2tl, .words = words, .accents = accents, .zh2tw = zh2tw };
+        return .{ .arena = arena, .han2tl = han2tl, .words = words, .regions = regions, .zh2tw = zh2tw };
     }
 
     pub fn deinit(self: *Frontend) void {
@@ -1051,8 +1002,9 @@ pub const Frontend = struct {
 
     /// The bytes of the four files, and the entry offsets kept beside them.
     pub fn bytes(self: *const Frontend) usize {
-        return self.han2tl.bytes.len + self.words.bytes.len + self.accents.bytes.len + self.zh2tw.bytes.len +
-            4 * (@as(usize, self.han2tl.count) + self.words.count + self.accents.count + self.zh2tw.count + 4);
+        return self.han2tl.bytes.len + self.words.bytes.len + self.zh2tw.bytes.len +
+            4 * (@as(usize, self.han2tl.count) + self.words.count + self.zh2tw.count + 4) +
+            ods.bytes(self.regions) + @sizeOf([]const Region);
     }
 
     /// The reference's `TLFront()(text, spans, words)` then `place_readings` then `tl_links` then `symbols_of`
@@ -1359,7 +1311,7 @@ fn placeReadings(a: std.mem.Allocator, front: *const Frontend, groups: []const G
             for (g.syl, 0..) |s, k| {
                 const c = cps.at[a_cp + k];
                 const ch = cps.text[c.start .. c.start + c.len];
-                const r = try accentReading(&front.accents, a, ch, s, place);
+                const r = try accentReading(a, front, ch, s, place);
                 copy[k] = if (phones(r, false) != null) r else s;
             }
             syl = copy;
@@ -1674,25 +1626,34 @@ fn int(v: std.json.Value) i64 {
     return v.integer;
 }
 
-fn concatNames(a: std.mem.Allocator, list: []const Part) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
+/// "tl_tsh <vowel> <coda>" into a caller buffer; a syllable is at most 6 parts.
+fn namesInto(buf: []u8, list: []const Part) []const u8 {
+    var n: usize = 0;
     for (list, 0..) |p, k| {
-        if (k > 0) try out.append(a, ' ');
-        try out.appendSlice(a, p.slice());
+        if (k > 0) {
+            buf[n] = ' ';
+            n += 1;
+        }
+        const s = p.slice();
+        @memcpy(buf[n..][0..s.len], s);
+        n += s.len;
     }
-    return out.toOwnedSlice(a);
+    return buf[0..n];
 }
 
-fn concatRows(a: std.mem.Allocator, ids: []const u16) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    var buf: [8]u8 = undefined;
+fn rowsInto(buf: []u8, ids: []const u16) []const u8 {
+    var n: usize = 0;
+    var one: [8]u8 = undefined;
     for (ids, 0..) |id, k| {
-        if (k > 0) try out.append(a, ' ');
-        try out.appendSlice(a, rowId(id, &buf));
+        if (k > 0) {
+            buf[n] = ' ';
+            n += 1;
+        }
+        const s = rowId(id, &one);
+        @memcpy(buf[n..][0..s.len], s);
+        n += s.len;
     }
-    return out.toOwnedSlice(a);
+    return buf[0..n];
 }
 
 test "tts_bluemagpie_v2 taiwanese: the tone rules against the syllables they rewrite" {
@@ -1852,14 +1813,12 @@ test "tts_bluemagpie_v2 taiwanese: phones against the reference on every enumera
             bad += 1;
             continue;
         };
-        const syms = try concatNames(testing.allocator, got.slice());
-        defer testing.allocator.free(syms);
-        const rows = try concatRows(testing.allocator, &.{});
-        testing.allocator.free(rows);
+        var sym_buf: [96]u8 = undefined;
+        var row_buf: [96]u8 = undefined;
+        const syms = namesInto(&sym_buf, got.slice());
         var ids: [6]u16 = undefined;
         for (got.slice(), 0..) |p, k| ids[k] = p.row;
-        const row_ids = try concatRows(testing.allocator, ids[0..got.len]);
-        defer testing.allocator.free(row_ids);
+        const row_ids = rowsInto(&row_buf, ids[0..got.len]);
         if (!std.mem.eql(u8, syms, want_syms) or !std.mem.eql(u8, row_ids, want_rows)) {
             std.debug.print("taiwanese phones: {s} ({s}):\n  symbols {s}\n  expected {s}\n  rows {s}\n  expected {s}\n", .{
                 syl, if (joined) "joined" else "plain", syms, want_syms, row_ids, want_rows,
@@ -1983,16 +1942,22 @@ test "tts_bluemagpie_v2 taiwanese: the front end against the reference on the te
         for (want_rows.array.items, res.rows, 0..) |wr, rr, gi| {
             try testing.expectEqual(wr.array.items.len, rr.len);
             for (wr.array.items, rr) |ws, rs| {
-                const got = try concatRows(testing.allocator, rs);
-                defer testing.allocator.free(got);
-                var want: std.ArrayList(u8) = .empty;
-                defer want.deinit(testing.allocator);
+                var got_buf: [96]u8 = undefined;
+                var want_buf: [96]u8 = undefined;
+                const got = rowsInto(&got_buf, rs);
+                var wn: usize = 0;
                 for (ws.array.items, 0..) |wi, k| {
-                    if (k > 0) try want.append(testing.allocator, ' ');
-                    try want.appendSlice(testing.allocator, str(wi));
+                    if (k > 0) {
+                        want_buf[wn] = ' ';
+                        wn += 1;
+                    }
+                    const w = str(wi);
+                    @memcpy(want_buf[wn..][0..w.len], w);
+                    wn += w.len;
                 }
-                if (!std.mem.eql(u8, want.items, got)) {
-                    std.debug.print("taiwanese front end: {s}: group {d} rows {s} != {s}\n", .{ text, gi, got, want.items });
+                const want = want_buf[0..wn];
+                if (!std.mem.eql(u8, want, got)) {
+                    std.debug.print("taiwanese front end: {s}: group {d} rows {s} != {s}\n", .{ text, gi, got, want });
                     return error.TestUnexpectedResult;
                 }
             }
@@ -2019,6 +1984,72 @@ test "tts_bluemagpie_v2 taiwanese: the translation cache, a hit or a named miss"
             const got = try front.translate(testing.allocator, text);
             defer testing.allocator.free(got);
             try testing.expectEqualStrings(want, got);
+        }
+    }
+}
+
+test "tts_bluemagpie_v2 taiwanese: the place table is built from the dictionary's ODS exactly as the reference builds it" {
+    const a = testing.allocator;
+    var fx = (try openFixture(a)) orelse return error.SkipZigTest;
+    defer fx.deinit();
+    const ods_v = try fixture.Fixture.at(fx.root, "ods");
+    const pack = packPath() orelse return error.SkipZigTest;
+    var buf: [4096]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/kautian.ods", .{pack});
+    var sha: [32]u8 = undefined;
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return error.BadFixture;
+        defer f.close(io);
+        var rb: [1 << 16]u8 = undefined;
+        var rs = f.reader(io, &rb);
+        const body = try rs.interface.allocRemaining(a, .limited(1 << 20));
+        defer a.free(body);
+        std.crypto.hash.sha2.Sha256.hash(body, &sha, .{});
+    }
+    const hex = std.fmt.bytesToHex(sha, .lower);
+    try testing.expectEqualStrings(str(fixture.Fixture.at(ods_v, "sha256") catch return error.BadFixture), &hex);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const got = try ods.regions(arena.allocator(), .{ .path = path });
+    const want = fixture.Fixture.at(ods_v, "regions") catch return error.BadFixture;
+    try testing.expectEqual(want.object.count(), got.len);
+    for (got) |r| {
+        const rows_v = want.object.get(r.ch) orelse {
+            std.debug.print("taiwanese ods: unexpected character {s}\n", .{r.ch});
+            return error.TestUnexpectedResult;
+        };
+        try testing.expectEqual(rows_v.array.items.len, r.rows.len);
+        for (rows_v.array.items, r.rows) |row_v, row| {
+            try testing.expectEqual(row_v.object.count(), row.len);
+            for (row) |q| {
+                const syl = row_v.object.get(PLACES[q.place]) orelse {
+                    std.debug.print("taiwanese ods: {s}: unexpected place {s}\n", .{ r.ch, PLACES[q.place] });
+                    return error.TestUnexpectedResult;
+                };
+                try testing.expectEqualStrings(syl.string, q.syl);
+            }
+        }
+    }
+
+    const bad = fixture.Fixture.at(ods_v, "bad") catch return error.BadFixture;
+    var it = bad.object.iterator();
+    while (it.next()) |e| {
+        const b64 = e.value_ptr.string;
+        const Decoder = std.base64.standard.Decoder;
+        const n = Decoder.calcSizeForSlice(b64) catch return error.BadFixture;
+        const bytes = try a.alloc(u8, n);
+        defer a.free(bytes);
+        Decoder.decode(bytes, b64) catch return error.BadFixture;
+        if (ods.regions(arena.allocator(), .{ .bytes = bytes })) |_| {
+            std.debug.print("taiwanese ods: {s} was accepted\n", .{e.key_ptr.*});
+            return error.TestUnexpectedResult;
+        } else |err| {
+            if (err != error.BadTable and err != error.BadUtf8) {
+                std.debug.print("taiwanese ods: {s}: {any}\n", .{ e.key_ptr.*, err });
+                return error.TestUnexpectedResult;
+            }
         }
     }
 }

@@ -6,8 +6,9 @@
 The real bundle is gated, so this script writes its own small bundle under `--bundle` (default
 `/tmp/bm/v2/fe-bundle-taiwanese`) in exactly the schema the reference reads: `tables/han2tl.json`
 ({stretch: 'syllable syllable'}), `tables/tl_words.json` ({word: '110'}, one bit per character),
-`tables/zh2tw.json` ({Mandarin: Taiwanese}) and `nan/models/accent_regions.json`
-({character: [{place: syllable}]}). The reference modules are copied from `--repo` and read those files; every
+`tables/zh2tw.json` ({Mandarin: Taiwanese}) and `tables/kautian.ods`, an ODS this script writes with the 語音差異
+sheet of the dictionary (that sheet is what `nan/accent_region.py build` reads; the expected place table below is
+its own output on that file). The reference modules are copied from `--repo` and read those files; every
 expected value below is their own output (`tl_phones.symbols_of`, `tl_front.TLFront.__call__`,
 `engine.Engine.place_accent / place_readings / tl_links`, whose source is taken from `renderer-v5/engine.py`
 and run with a stand-in object, because importing the engine needs torch, soundfile and soxr).
@@ -23,13 +24,17 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import hashlib
+import io
 import itertools
 import json
 import re
 import shutil
 import sys
+import zipfile
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 REV = '458703a485'
 
@@ -62,12 +67,91 @@ HAN2TL = {
 TL_WORDS = {'逐家': '11', '市仔': '11', '菜市仔': '110', '雞肉': '10', '機器': '10', '學習': '10', '時陣': '10',
             '釣魚': '10', '今仔日': '110', '物件': '10', '阮阿母': '111', '食飯': '10', '逐家好': '110',
             '機器學習': '1110', '公園': '10', '出門': '10', '雨傘': '10', '毋通': '11', '大家': '10', '轉來': '10'}
-ACCENTS = {
-    '八': [dict(臺北='pueh4', 鹿港='pueh4', 三峽='pueh4', 金門='pueh4', 馬公='pueh4', 新竹='pueh4',
-               宜蘭='peh4', 臺中='peh4', 臺南='peh4', 高雄='peh4')],
-    '雞': [dict(臺北='kue1', 鹿港='kue1', 三峽='kue1', 金門='kue1', 馬公='kue1', 新竹='kue1',
-               宜蘭='ke1', 臺中='ke1', 臺南='ke1', 高雄='ke1')],
-}
+PLACES = ['鹿港', '三峽', '臺北', '宜蘭', '臺南', '高雄', '金門', '馬公', '新竹', '臺中']
+
+
+def cell(text=None, repeat=1, value=None, formula=None):
+    """One `table:table-cell`: display text (what the reference reads), an optional repeat, a numeric value or a formula."""
+    attrs = ''
+    if repeat != 1:
+        attrs += f' table:number-columns-repeated="{repeat}"'
+    if formula is not None:
+        attrs += f' table:formula="of:={escape(formula, {chr(34): "&quot;"})}"'
+    if value is not None:
+        attrs += f' office:value-type="float" office:value="{value}"'
+    elif text is not None:
+        attrs += ' office:value-type="string"'
+    if text is None:
+        return f'<table:table-cell{attrs}/>'
+    return f'<table:table-cell{attrs}><text:p>{escape(text)}</text:p></table:table-cell>'
+
+
+def row(*cells):
+    return '<table:table-row>' + ''.join(cells) + '</table:table-row>'
+
+
+def content_xml(sheets):
+    body = ''.join(f'<table:table table:name="{escape(name)}">' + ''.join(rows) + '</table:table>'
+                   for name, rows in sheets)
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+            'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+            'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3">'
+            '<office:body><office:spreadsheet>' + body + '</office:spreadsheet></office:body>'
+            '</office:document-content>').encode('utf-8')
+
+
+def zip_of(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as z:
+        z.writestr(zipfile.ZipInfo('mimetype'), 'application/vnd.oasis.opendocument.spreadsheet',
+                   compress_type=zipfile.ZIP_STORED)
+        for name, data in files.items():
+            z.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+    return buf.getvalue()
+
+
+def ods(sheets):
+    return zip_of({'content.xml': content_xml(sheets)})
+
+
+# The 語音差異 rows of the scratch dictionary: the layout `accent_region.build` reads, with the cell forms that
+# make its rules visible -- a comma and a slash after the reading, spaces around it, a formula cell and a numeric
+# cell whose display text is the reading, repeated empty cells, an unreadable cell, a row shorter than 12 cells,
+# a row with no character, and rows whose readings do not differ by place.
+GOOD_ROWS = [
+    row(cell('編號'), cell('字'), *[cell(p + '腔') for p in PLACES]),
+    row(cell('八'), cell('八'), cell('pueh4, pueh8'), cell('pueh4/pueh8'), cell(' pueh4 '),
+        cell('peh4', formula='"peh4"'), cell('peh4'), cell('peh4'), cell('xyz'), cell(),
+        cell('pueh4'), cell('peh4')),
+    row(cell('雞'), cell('雞'), cell('kue1'), cell(repeat=2), cell('ke1'), cell('ke1'), cell('ke1'),
+        cell('kue1', value='1'), cell('kue1', formula='"kue1"'), cell('kue1', repeat=2)),
+    row(cell('八'), cell('八'), cell('pueh4'), cell('pueh4'), cell('pueh4')),  # five cells: skipped
+    row(cell('八'), cell(), *[cell('pueh4')] * 10),  # no character: skipped
+    row(cell('八'), cell('八'), *[cell('pueh4')] * 10),  # one reading only: dropped
+    row(cell('雞'), cell('雞'), *[cell('ke1')] * 10),  # one reading only: dropped
+    row(cell('雞'), cell('雞'), *[cell('xyz')] * 10),  # no reading at all: dropped
+]
+
+
+def good_ods():
+    return ods([('其他的表', [row(cell('字'), cell('八'), cell('pueh4'))]), ('語音差異', GOOD_ROWS)])
+
+
+def bad_ods(good, xml):
+    """Files the plugin must refuse by name; expected outputs are the plugin's own errors, not the reference's."""
+    cut = xml.index(b'</table:table-row>') + 8
+    short_header = [row(cell('編號'), cell('字'), cell('鹿港'), cell('三峽'), cell('臺北'))] + GOOD_ROWS[1:]
+    return {
+        'no_content': zip_of({}),
+        'truncated_zip': good[:int(len(good) * 0.6)],
+        'truncated_xml': zip_of({'content.xml': xml[:cut]}),
+        'short_header': ods([('語音差異', short_header)]),
+        'missing_sheet': ods([('其他的表', GOOD_ROWS)]),
+        'absurd_repeat': ods([('語音差異', [GOOD_ROWS[0], row(cell('八'), cell('八'), cell('pueh4', repeat=100000000))])]),
+    }
+
+
 ZH2TW = {'下雨了。': '落雨矣。', '出門要記得帶雨傘。': '出門愛會記得紮雨傘。'}
 
 
@@ -91,8 +175,9 @@ def write_bundle(bundle):
     tables.mkdir(parents=True, exist_ok=True)
     models.mkdir(parents=True, exist_ok=True)
     for path, value in ((tables / 'han2tl.json', HAN2TL), (tables / 'tl_words.json', TL_WORDS),
-                        (tables / 'zh2tw.json', ZH2TW), (models / 'accent_regions.json', ACCENTS)):
+                        (tables / 'zh2tw.json', ZH2TW)):
         path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True), encoding='utf-8')
+    (tables / 'kautian.ods').write_bytes(good_ods())
 
 
 def reference(repo, bundle, out):
@@ -105,7 +190,6 @@ def reference(repo, bundle, out):
     (run / 'data').mkdir(exist_ok=True)
     for name in ('han2tl.json', 'tl_words.json'):
         (run / 'models' / name).write_text((bundle / 'tables' / name).read_text(encoding='utf-8'), encoding='utf-8')
-    (run / 'models' / 'accent_regions.json').write_text((bundle / 'nan/models/accent_regions.json').read_text(encoding='utf-8'), encoding='utf-8')
     (run / 'data' / 'zh2tw.json').write_text((bundle / 'tables/zh2tw.json').read_text(encoding='utf-8'), encoding='utf-8')
     sys.path.insert(0, str(run))
     import tl_front
@@ -301,11 +385,19 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     write_bundle(a.bundle)
     tl_front, tl_phones, tl_words, ns, control = reference(a.repo, a.bundle, a.out)
+    run = a.out / 'ref' / 'nan'
+    sys.path.insert(0, str(run))
+    import accent_region  # the reference's builder, from the copy `reference` made
+    accents_path = run / 'models' / 'accent_regions.json'
+    n_chars, n_rows, n_bad = accent_region.build(a.bundle / 'tables/kautian.ods', accents_path)
+    accents = json.loads(accents_path.read_text(encoding='utf-8'))
+    good = (a.bundle / 'tables/kautian.ods').read_bytes()
+    xml = content_xml([('其他的表', [row(cell('字'), cell('八'), cell('pueh4'))]), ('語音差異', GOOD_ROWS)])
     bases, phones_cases = build_phones(tl_phones)
     texts = build_texts(tl_front, tl_phones, tl_words, ns, control)
     assets = {}
     for p in (a.bundle / 'tables/han2tl.json', a.bundle / 'tables/tl_words.json', a.bundle / 'tables/zh2tw.json',
-              a.bundle / 'nan/models/accent_regions.json'):
+              a.bundle / 'tables/kautian.ods'):
         assets[str(p.relative_to(a.bundle))] = hashlib.sha256(p.read_bytes()).hexdigest()
     out = {
         'reference': f'OpenFormosa/BlueMagpie-TTS-v2 {REV}',
@@ -314,11 +406,17 @@ def main():
         'phones': phones_cases,
         'texts': texts,
         'translations': build_translations(),
+        'ods': {
+            'sha256': hashlib.sha256(good).hexdigest(),
+            'regions': accents,
+            'bad': {name: base64.b64encode(body).decode('ascii') for name, body in bad_ods(good, xml).items()},
+        },
     }
     path = a.out / 'taiwanese.json'
     path.write_text(json.dumps(out, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     print(f'{path}: {len(bases)} syllables ({len(phones_cases)} phone cases), {len(texts)} texts, '
-          f'{len(out["translations"])} translations, {path.stat().st_size} bytes')
+          f'{len(out["translations"])} translations, {n_chars} characters by place ({n_rows} rows, {n_bad} unreadable '
+          f'cells) from the scratch ODS, {path.stat().st_size} bytes')
 
 
 if __name__ == '__main__':
