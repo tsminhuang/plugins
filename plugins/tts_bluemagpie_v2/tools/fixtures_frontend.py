@@ -21,7 +21,7 @@ The rest of the serve configuration is the reference's own: the English reader w
 `engine.py:229`), the number head on Barbet (`engine.py:419-424`), `split_words` (`:237-239`), Barbet's states
 (`:224`, the public release at `--barbet`) and the timing checkpoint (`timing_speech.pt`, `:208`). The timing plan is
 the checkpoint's own and deterministic (`timing.py:161-169`: no noise, no temperature), so its integers are recorded
-and comparable; the tempo estimator is not run (`has_tempo=False`), so `lock_tempo` sees a null tempo.
+and comparable; the plan is a `TimingModel7`, so `lock_tempo`'s calibration runs (`engine.py:656`, tempo null).
 
 The vocabulary is the engine's own expression (`engine.py:206`): `vocabulary_v6` over the bundle's
 `base/model_config.json`, with the stressed English rows and 200 unit rows its `renderer_config.json` asks for.
@@ -288,7 +288,13 @@ def build(run: Path, mods, repo: Path, bundle: Path, barbet: Path):
     r.split_words = True
     r.numbers = True
     r.has_stress = True
-    r.has_tempo = False
+    # The serve engine has the tempo model (`engine.py:213`: `has_tempo = isinstance(self.tm, TimingModel7)`), so a
+    # request without a reference still passes through `lock_tempo`'s calibration (`:656`). Its tempo is null here.
+    r.has_tempo = True
+    r.tempo = None
+    r.tempo_stats = None
+    r.tmu = None
+    r.tempo_cal = 0.075  # `engine.py:211`, `TEMPO_CAL`, with no sampled plan to damp it
     r.timing_flow = False
     r.spread = 1.0
     r.en_pauses = "keep"
@@ -312,7 +318,7 @@ def build(run: Path, mods, repo: Path, bundle: Path, barbet: Path):
         return hidden[key]
 
     r.lm, r.tok, r.states = lm, tok_lm, states
-    from timing_v7 import load_timing, vocabulary_of
+    from timing_v7 import load_timing, mu_table, stats as tempo_stats, vocabulary_of
     r.tm, _tm_step = load_timing(str(bundle / "timing_speech.pt"), "cpu")
     # The timing model reads its own rows (`engine.py:210`): a phone the checkpoint lacks falls back in `_prepare`
     # (`engine.py:718`), so the two tables are kept apart.
@@ -346,6 +352,18 @@ def build(run: Path, mods, repo: Path, bundle: Path, barbet: Path):
         return r.numbers or None
 
     r.number_reader = number_reader
+
+    def lock_tempo(ids, dur, pause, rate=1.0):
+        # `Engine.lock_tempo` (`engine.py:642-660`) on a stand-in: only `tempo`, `tempo_cal`, `tempo_stats`, `tmu`.
+        import types as _types
+        if r.tempo_stats is None:
+            from timing_v7 import mu_table, stats as _stats
+            r.tempo_stats = _stats()
+            r.tmu = mu_table(r.tvocab, r.tempo_stats)
+        fake = _types.SimpleNamespace(tempo=None, tempo_cal=r.tempo_cal, tempo_stats=r.tempo_stats, tmu=r.tmu)
+        return mods["lock_tempo"].__get__(fake)(ids, dur, pause, rate)
+
+    r.lock_tempo = lock_tempo
     r.zh_text = lambda text: text
     r.end_ticks = lambda: None if (r.nan_mode or r.tl_tag) else int(round(0.3 * 100))
     return r
@@ -367,6 +385,25 @@ LAYOUT = [
     ("手機沒電了，怎麼辦？", 60), ("請稍等一下", 3), ("台灣大學資訊工程學系", 4),
     ("風吹過稻田，發出沙沙的聲音。", 60), ("小孩子在公園裡玩耍。", 60),
 ]
+
+
+def _engine_method(run: Path, repo: Path):
+    """`engine.Engine.lock_tempo` of the run directory's own copy, with the renderer's audio packages stubbed."""
+    import types as _types
+    import importlib.machinery as _mach
+    for name in ("torchaudio", "torchaudio.compliance", "torchaudio.compliance.kaldi"):
+        m = sys.modules.setdefault(name, _types.ModuleType(name))
+        m.__spec__ = _mach.ModuleSpec(name, None)
+        m.__path__ = []
+    sys.modules["torchaudio"].compliance = sys.modules["torchaudio.compliance"]
+    sys.modules["torchaudio.compliance"].kaldi = sys.modules["torchaudio.compliance.kaldi"]
+    # By file, so the run directory's copies stay first on `sys.path`: the g2p model is read relative to its module.
+    import importlib.util as _ilu
+    sys.path.append(str(repo / "src"))  # `barbet_speech`, which `model_v2` imports; the run copies stay first
+    spec = _ilu.spec_from_file_location("engine_ref", run / "renderer-v5" / "engine.py")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.Engine.lock_tempo
 
 
 def layout_cases(ref, run: Path, mods) -> list:
@@ -573,6 +610,7 @@ def main(argv):
     mods["conditions_v2"] = lambda system, rb: Stub()
     # gen_v5.controls only turns the unit list into tensors neither stub reads; the units are captured instead.
     mods["controls"] = lambda units, vocab, dev: {}
+    mods["lock_tempo"] = _engine_method(run, a.repo.resolve())
     mods["with_rec"] = lambda cond, *rec: cond
     mods["tail_weights"] = lambda units, frames, sec: np.zeros(frames, np.float32)
     ns = methods(a.repo.resolve(), mods)

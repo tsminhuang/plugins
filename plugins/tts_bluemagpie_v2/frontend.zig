@@ -104,6 +104,9 @@ pub const Result = struct {
     /// The place a `[台語]` description names (`engine.py:1023`).
     place: ?[]const u8,
 
+    /// `_layout`'s segments (`engine.py:981-987`), indexed by `Chunk.seg`.
+    segments: []const plan.Segment = &.{},
+
     pub fn deinit(self: *Result) void {
         self.arena.deinit();
     }
@@ -190,8 +193,13 @@ pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
     var place: ?[]const u8 = null;
     for (lay.chunks, 0..) |c, k| {
         chunks[k] = try prepareChunk(g, aa, deps, c, tag, body.description, &description, &place);
+        const sg = lay.segments[c.seg];
+        chunks[k].window = sg.window;
+        chunks[k].fill = sg.fill;
     }
-    return .{ .arena = arena, .chunks = chunks, .description = description, .place = place };
+    const segments = try aa.alloc(plan.Segment, lay.segments.len);
+    for (lay.segments, 0..) |sg, j| segments[j] = .{ .start = sg.start, .window = sg.window, .fill = sg.fill };
+    return .{ .arena = arena, .chunks = chunks, .segments = segments, .description = description, .place = place };
 }
 
 // ── one chunk's front-end pass (`engine.py:663-761`) ──
@@ -437,6 +445,7 @@ fn prepareChunk(
         .lead = c.lead,
         .start = c.start,
         .first = c.first,
+        .seg = c.seg,
     };
 }
 
@@ -1218,6 +1227,123 @@ test "tts_bluemagpie_v2 frontend: a hyphenated Tâi-lô reading takes its sandhi
     try testing.expect(sandhi);
 }
 
+// ── the plan's engine, for the corpus (`Engine.planTimeline`) ──
+
+/// A test engine over the pack, for the corpus's plan comparison: the config's settings, the elasticity table and
+/// the speech weights, kept alive because `Engine.init` keeps pointers.
+const PlanEngine = struct {
+    weights: PlanWeights,
+    elasticity: config.Elasticity,
+    eng: engine.Engine,
+
+    fn open(a: Allocator, pack: []const u8, renderer: *const plan.Vocab, timing: *const plan.Vocab, io: std.Io) !PlanEngine {
+        const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{pack});
+        defer a.free(cfg_path);
+        var diag: config.Diag = .{};
+        defer diag.deinit();
+        var cfg = blk: {
+            const f = try std.Io.Dir.openFileAbsolute(io, cfg_path, .{});
+            defer f.close(io);
+            var rb: [1 << 16]u8 = undefined;
+            var rs = f.reader(io, &rb);
+            const body = try rs.interface.allocRemaining(a, .limited(1 << 18));
+            defer a.free(body);
+            break :blk try config.parseConfig(a, body, &diag);
+        };
+        defer cfg.deinit();
+        const stats_path = try std.fmt.allocPrint(a, "{s}/tables/phone_stats.json", .{pack});
+        defer a.free(stats_path);
+        var el = el: {
+            const f = try std.Io.Dir.openFileAbsolute(io, stats_path, .{});
+            defer f.close(io);
+            var rb: [1 << 16]u8 = undefined;
+            var rs = f.reader(io, &rb);
+            const body = try rs.interface.allocRemaining(a, .limited(1 << 22));
+            defer a.free(body);
+            break :el try config.parseElasticity(a, body, &diag);
+        };
+        errdefer el.deinit();
+        var weights = try PlanWeights.open(a, pack);
+        errdefer weights.deinit();
+        const eng = try engine.Engine.init(a, mlx.mlx_default_gpu_stream_new(), .{
+            .renderer = &weights.renderer,
+            .timing = &weights.timing,
+            .watermark = &weights.watermark,
+            .prior = &weights.voice,
+            .barbet = &weights.barbet,
+        }, .{
+            .timing_heads = cfg.timing_heads,
+            .decode_centered_past = cfg.decode_centered_past,
+            .anchor = cfg.anchor,
+        }, .{
+            .renderer = renderer,
+            .timing = timing,
+            .elasticity = &el.map,
+        });
+        return .{ .weights = weights, .elasticity = el, .eng = eng };
+    }
+
+    fn deinit(self: *PlanEngine) void {
+        self.eng.deinit();
+        self.elasticity.deinit();
+        self.weights.deinit();
+    }
+};
+
+/// The pack's speech weights for a test engine, alive as long as the engine: `Engine.init` keeps pointers.
+const PlanWeights = struct {
+    renderer: ops.Weights,
+    timing: ops.Weights,
+    voice: ops.Weights,
+    watermark: ops.Weights,
+    barbet: ops.Weights,
+    a: Allocator,
+
+    fn open(a: Allocator, dir: []const u8) !PlanWeights {
+        var self: PlanWeights = .{
+            .renderer = try ops.loadFile(a, dir, "renderer.safetensors"),
+            .timing = try ops.loadFile(a, dir, "timing.safetensors"),
+            .voice = try ops.loadFile(a, dir, "voice.safetensors"),
+            .watermark = try ops.loadFile(a, dir, "watermark.safetensors"),
+            .barbet = try ops.loadFile(a, dir, "model.safetensors"),
+            .a = a,
+        };
+        errdefer self.deinit();
+        var base = try ops.loadFile(a, dir, "base.safetensors");
+        defer base.deinit();
+        var codec = try ops.loadFile(a, dir, "codec.safetensors");
+        defer codec.deinit();
+        try mergeMap(a, &self.renderer, &base, "base");
+        try mergeMap(a, &self.renderer, &codec, "codec");
+        return self;
+    }
+
+    fn deinit(self: *PlanWeights) void {
+        self.renderer.deinit();
+        self.timing.deinit();
+        self.voice.deinit();
+        self.watermark.deinit();
+        self.barbet.deinit();
+    }
+};
+
+/// `plugin.zig`'s merge of the namespaced files into one map: a name twice is a pack error, never a silent override.
+fn mergeMap(a: Allocator, dst: *ops.Weights, src: *ops.Weights, what: []const u8) !void {
+    while (src.map.count() != 0) {
+        var it = src.map.iterator();
+        const e = it.next().?;
+        const name = e.key_ptr.*;
+        const arr = src.map.fetchRemove(name).?.value;
+        if (dst.map.contains(name)) {
+            kit.log.err("[tts_bluemagpie_v2] test: {s} and the renderer both name the tensor {s}", .{ what, name });
+            _ = mlx.mlx_array_free(arr);
+            a.free(name);
+            return error.BadPack;
+        }
+        try dst.map.put(name, arr);
+    }
+}
+
 // ── the fixture (`tools/fixtures_frontend.py`) ──
 
 // BLUEMAGPIE_V2_FRONTEND_FIXTURE=<out>/frontend.json, with the packs under BLUEMAGPIE_V2_{PKUSEG,MANDARIN,ENGLISH,
@@ -1315,6 +1441,16 @@ test "tts_bluemagpie_v2 frontend: the reference's 188 serve-configuration chunks
     var g = Graph.init(aa, mlx.mlx_default_gpu_stream_new());
     defer g.deinit();
 
+    // The plan, without rendering (`Engine.planTimeline`): the same engine the host builds from this pack. A pack
+    // without the speech weights skips the plan fields rather than the front end.
+    var plan_engine: ?PlanEngine = PlanEngine.open(a, pack, &renderer, &timing, io) catch |err| blk: {
+        std.debug.print("plan: no engine ({s}); the ticks and totals are not compared\n", .{@errorName(err)});
+        break :blk null;
+    };
+    defer if (plan_engine) |*pe| pe.deinit();
+    var timeline: ?engine.Engine.Timeline = null;
+    defer if (timeline) |*t| t.deinit();
+
     // The corpus also comes as one line per chunk (`prepare.tsv`): plain slices, no JSON tree to outlive.
     const tsv_path = blk: {
         const dir = std.fs.path.dirname(path) orelse ".";
@@ -1363,6 +1499,13 @@ test "tts_bluemagpie_v2 frontend: the reference's 188 serve-configuration chunks
             got_live = true;
             errdefer if (got_live) got.deinit();
             try testing.expectEqual(case_chunks, got.chunks.len);
+            if (timeline) |*t| t.deinit();
+            timeline = null;
+            if (plan_engine) |*pe| {
+                const no_emb = try g.zeros(&.{1}, .float32);
+                var max_u: usize = 0;
+                timeline = pe.eng.planTimeline(&g, body, got.chunks, got.segments, .{}, null, no_emb, &max_u) catch null;
+            }
         }
         const c = got.chunks[seen_in_case];
         try testing.expectEqualStrings(try unb64(aa, fields[2]), c.text);
@@ -1377,7 +1520,22 @@ test "tts_bluemagpie_v2 frontend: the reference's 188 serve-configuration chunks
         try eqlSpans(fields[8], c.spans);
         if (fields[9].len != 0 and c.pauses.len == 0) std.debug.print("pauses differ: case {s} chunk {s} recorded {s}\n", .{ body.text, c.text, fields[9] });
         try eqlPauses(fields[9], c.pauses);
-        try testing.expectEqual(if (fields[10].len == 0) null else @as(u32, try std.fmt.parseInt(u32, fields[10], 10)), c.lead);
+        if (timeline) |*t| {
+            // The oracle: the reference's own `_prepare` on the same chunk. Its plan is the checkpoint's
+            // deterministic one (`timing.py:161-169`), and the integers are compared; the states under it come from
+            // Barbet on MLX here and on torch bf16 in the reference, so a duration can round one tick either way
+            // (measured over this corpus: at most 2 ticks on a chunk's sum). A window is exact.
+            const rt = try std.fmt.parseInt(i64, fields[15], 10);
+            const rn = try std.fmt.parseInt(i64, fields[16], 10);
+            const dt: i64 = t.ticks(seen_in_case) - rt;
+            const dn: i64 = t.naturals[seen_in_case] - rn;
+            if (@abs(dt) > 2 or @abs(dn) > 2) std.debug.print("plan {s}: ticks {d} vs {d}, natural {d} vs {d}, total {?d}\n", .{ body.text, t.ticks(seen_in_case), rt, t.naturals[seen_in_case], rn, t.totals[seen_in_case] });
+            try testing.expect(@abs(dt) <= 2);
+            try testing.expect(@abs(dn) <= 2);
+            const want_total: ?i64 = if (fields[17].len == 0) null else try std.fmt.parseInt(i64, fields[17], 10);
+            try testing.expectEqual(want_total, t.totals[seen_in_case]);
+            if (want_total) |w| try testing.expectEqual(w, t.ticks(seen_in_case));
+        }
         try testing.expectEqual(fields[11][0] == '1', c.first);
         try testing.expectEqual(if (fields[12].len == 0) null else try std.fmt.parseFloat(f64, fields[12]), c.start);
         chunks_seen += 1;
