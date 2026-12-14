@@ -202,7 +202,8 @@ test "tts_bluemagpie_v2 score: controls builds the 100 Hz cells of a plan" {
     }
     for (section(controls, "latent_mask")[0].array.items) |v| try testing.expectEqual(@as(f32, 1), number(v));
     for (c.latent) |v| try testing.expectEqual(@as(u8, 1), v);
-    try testing.expectEqual(@as(usize, 37), c.ticks);
-    try testing.expectEqual(@as(usize, 18), c.latent.len);
-    try testing.expectEqual(@as(u32, 7), c.barbet_units);
+    // The plan's own sizes: 37 cells / 18 frames / 7 units on the scratch recording, 108 / 54 / 19 on the real one.
+    try testing.expectEqual(row.len, c.ticks);
+    try testing.expectEqual(section(controls, "latent_mask")[0].array.items.len, c.latent.len);
+    try testing.expectEqual(plan.units.len, c.barbet_units);
 }

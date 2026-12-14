@@ -60,15 +60,15 @@ def signals():
     return {"noise": noise, "tones": tones, "clicks": clicks}
 
 
-def main(out: Path) -> None:
+def main(out: Path, checkpoint_path: Path | None = None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(SEED)
-    checkpoint = torch.load(CHECKPOINT, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(checkpoint_path or CHECKPOINT, map_location="cpu", weights_only=False)
     state = checkpoint["model"]
 
     save_file({k: v.contiguous() for k, v in state.items()}, str(out / "watermark.safetensors"))
 
-    generator = AudioSeal.load_generator(str(CHECKPOINT), nbits=16).eval()
+    generator = AudioSeal.load_generator(str(checkpoint_path or CHECKPOINT), nbits=16).eval()
     assert generator.normalizer is None, "the reference leaves the normalizer off (builder.py:119-121)"
 
     inputs, outputs = {}, {}
@@ -109,4 +109,10 @@ def main(out: Path) -> None:
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--weights", type=Path, default=None, help="the bundle's watermark/generator.pth")
+    a = ap.parse_args()
+    main(a.out, a.weights)

@@ -36,7 +36,7 @@ def load_reference(repo: Path):
     return CausalVocosDecoder
 
 
-def main(out: Path, repo: Path, weights: Path | None) -> None:
+def main(out: Path, repo: Path, weights: Path | None, flow: Path | None = None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(SEED)
     CausalVocosDecoder = load_reference(repo)
@@ -46,9 +46,11 @@ def main(out: Path, repo: Path, weights: Path | None) -> None:
     if weights is not None:
         blob = torch.load(weights, map_location="cpu", weights_only=False)
         state = blob["G_ema"] if "G_ema" in blob else blob["G"]
-        state = {k: v.float() for k, v in state.items() if k.startswith("decoder.")}
+        # The checkpoint nests the decoder under `decoder.`; the pack and the Zig reader keep that prefix, the
+        # module's own state_dict does not.
+        state = {k[len("decoder."):]: v.float() for k, v in state.items() if k.startswith("decoder.")}
         args = {**args, **{k: v for k, v in blob["args"].items() if k in ("latent_dim", "dim", "inter", "n50", "n100", "window")}}
-        mean, std = state["decoder.latent_mean"], state["decoder.latent_std"]
+        mean, std = state["latent_mean"], state["latent_std"]
     else:
         # Buffers the checkpoint carries as data; non-identity so the normalisation is exercised.
         mean, std = 0.25 * torch.randn(args["latent_dim"]), torch.exp(0.3 * torch.randn(args["latent_dim"]))
@@ -61,7 +63,15 @@ def main(out: Path, repo: Path, weights: Path | None) -> None:
         dec.load_state_dict(state)
     dec.eval().requires_grad_(False)
 
-    z9, z10 = torch.randn(1, 9, args["latent_dim"]), torch.randn(1, 10, args["latent_dim"])
+    if flow is not None:
+        # The real latents the released flow produced for the real sentence: its Euler sample and its own noise.
+        import json
+
+        recorded = json.loads((flow / "flow.json").read_text())["cases"][0]["samples"]
+        z9 = torch.tensor(recorded[0]["latent"], dtype=torch.float32)
+        z10 = torch.tensor(recorded[0]["z0"], dtype=torch.float32)
+    else:
+        z9, z10 = torch.randn(1, 9, args["latent_dim"]), torch.randn(1, 10, args["latent_dim"])
     inputs = {"latent9": z9, "latent10": z10}
     outputs = {}
     captured = {}
@@ -108,6 +118,7 @@ def main(out: Path, repo: Path, weights: Path | None) -> None:
         "reference_head": revision,
         "seed": SEED,
         "weight_source": "checkpoint" if weights is not None else "reference constructor, default init, seeded",
+        "latent_source": "the released flow's own sample and noise" if flow is not None else "seeded random",
         "parameters": params,
         "geometry": {**args, "centered_past": 1 if args["window"] == "centered-past" else 0, "n_fft": 640, "hop": 160},
         "inputs": {k: v.tolist() for k, v in inputs.items()},
@@ -124,5 +135,6 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--repo", type=Path, default=Path.home() / "tmp/bluemagpie-v2/repo")
     p.add_argument("--weights", type=Path, default=None)
+    p.add_argument("--flow", type=Path, default=None)
     a = p.parse_args()
-    main(a.out, a.repo, a.weights)
+    main(a.out, a.repo, a.weights, a.flow)

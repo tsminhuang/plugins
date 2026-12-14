@@ -266,5 +266,99 @@ def main(out: Path) -> None:
     print(f"wrote {out / 'timing.json'} and the three safetensors files, {V} symbols, d={D}")
 
 
+# ── the real weights ──
+
+
+def real(out: Path, bundle: Path, weights: Path) -> None:
+    """`timing_speech.pt` (TimingModel7) on the real sentence plan; `variants.v7` only, because the bundle carries no
+    v5 or flow timing checkpoint."""
+    import fixtures_real
+
+    fixtures_real.bootstrap(REF)
+    plan = fixtures_real.plan(bundle, weights)
+    ck = torch.load(bundle / "timing_speech.pt", map_location="cpu", weights_only=True)
+    model = timing_v7.TimingModel7(ck["ema"]["phone.weight"].shape[0] - 1, **ck["config"]).eval()
+    model.load_state_dict(ck["ema"])
+    vocab = timing_v7.vocabulary_of(model)
+    V = len(vocab)
+    st = json.loads((bundle / "tables/logdur_v7.json").read_text())
+    st["mu"].update(json.loads((bundle / "tables/tl_logdur.json").read_text())["mu"])
+    mu = timing_v7.mu_table(vocab, st)
+
+    raw = plan["batch"]
+    inputs = {
+        "ids": raw["ids"], "final": raw["final"], "states": raw["states"], "mask": raw["mask"],
+        "spk": raw["spk"], "spk_mask": raw["spk_mask"], "style": raw["style"], "style_mask": raw["style_mask"],
+        "tempo": [[0.0, 0.0]], "tempo_mask": [1],
+    }
+    b = batch(inputs, inputs["tempo"], inputs["tempo_mask"])
+    b_null = batch(inputs, [[0.0, 0.0]], [False])
+    with torch.no_grad():
+        out7 = model(b)
+        out7_null = model(b_null)
+    v7 = {"weights": "timing7.safetensors", "out": out7.tolist(), "out_null": out7_null.tolist(),
+          "plan": plans(model, b, (1.0, 1.25))}
+
+    out.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(out / "timing7.safetensors"))
+
+    plan0 = v7["plan"]["rate1"]
+    lock_cases = []
+    for tempo, cal in ((None, engine.TEMPO_CAL), (np.asarray([[0.7, -0.5]], np.float32), engine.TEMPO_CAL)):
+        for rate in (0.9, 1.0, 1.3):
+            fake = types.SimpleNamespace(tempo=tempo, tempo_cal=cal, tempo_stats=st, tmu=mu)
+            lock = engine.Engine.lock_tempo.__get__(fake)
+            dur = np.asarray(plan0["dur"][0], np.int64)
+            pause = np.asarray(plan0["pause"][0], np.int64)
+            d, p = lock(np.asarray(inputs["ids"][0]), dur.copy(), pause.copy(), rate)
+            lock_cases.append({"ids": [int(x) for x in inputs["ids"][0]], "dur": dur.tolist(),
+                               "pause": pause.tolist(), "rate": rate,
+                               "tempo": None if tempo is None else tempo[0].tolist(), "tempo_cal": cal,
+                               "expected": {"dur": d.tolist(), "pause": p.tolist()}})
+    spread_cases = []
+    for spread in (1.0, 1.45, 0.8):
+        dur = np.asarray(lock_cases[0]["expected"]["dur"], np.int64)
+        ix = np.arange(1, len(dur))
+        m = mu[np.asarray(inputs["ids"][0])[ix]]
+        r = np.log(np.maximum(dur[ix], 1.0)) - m
+        x = np.exp(m + r.mean() + spread * (r - r.mean()))
+        outd = dur.copy()
+        outd[ix] = np.clip(np.round(x * dur[ix].sum() / x.sum()), 2, 80)
+        spread_cases.append({"ids": [int(x_) for x_ in inputs["ids"][0]], "dur": dur.tolist(),
+                             "spread": spread, "expected": outd.tolist()})
+
+    doc = {
+        "config": {"vocab_size": V, "d": ck["config"]["d"], "layers": ck["config"]["layers"],
+                   "heads": ck["config"]["heads"], "state_dim": STATE, "spk_dim": 192, "style_dim": 2 * STATE},
+        "module": "timing",
+        "reference": "OpenFormosa/BlueMagpie-TTS-v2@458703a485",
+        "weight_source": "checkpoint",
+        "weights": "timing7.safetensors",
+        "vocabulary": list(vocab),
+        "stats": st,
+        "inputs": inputs,
+        "sequence": [],
+        "outputs": {"mu": mu.tolist()},
+        "variants": {"v7": v7},
+        "lock_tempo": {"tau": st["tau"], "pi": st["pi"], "cases": lock_cases},
+        "spread": {"cases": spread_cases},
+    }
+    (out / "timing.json").write_text(json.dumps(doc))
+    print(f"wrote {out / 'timing.json'} and timing7.safetensors, {V} symbols, "
+          f"d={ck['config']['d']} heads={ck['config']['heads']}")
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--bundle", type=Path, default=None)
+    ap.add_argument("--weights", type=Path, default=None)
+    args = ap.parse_args()
+    if args.weights is not None:
+        if args.bundle is None:
+            raise SystemExit("--weights needs --bundle")
+        real(args.out, args.bundle, args.weights)
+    else:
+        main(args.out)

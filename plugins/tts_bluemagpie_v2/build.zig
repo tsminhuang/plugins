@@ -38,6 +38,22 @@ pub fn build(b: *std.Build) void {
         .dependOn(&run_live.step);
     const bin = b.step("live-test-bin", "Only build the live tests, to zig-out/bin/live-test");
     bin.dependOn(&b.addInstallArtifact(live, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
+
+    // `zig build measure-load -- <pack> <file>...`: the load time and peak RSS each module's file costs (bill terms).
+    const measure_root = b.createModule(.{
+        .root_source_file = b.path("measure_load.zig"),
+        .target = root.resolved_target.?,
+        .optimize = root.optimize,
+        .link_libc = true,
+        .imports = live_imports,
+    });
+    const measure = b.addExecutable(.{ .name = "measure-load", .root_module = measure_root });
+    measure_root.addLibraryPath(.{ .cwd_relative = frameworks });
+    measure_root.linkSystemLibrary("mlxc", .{});
+    measure_root.addRPath(.{ .cwd_relative = frameworks });
+    for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| measure_root.linkFramework(fw, .{});
+    b.step("measure-load", "Build zig-out/bin/measure-load, the per-file load time and peak RSS")
+        .dependOn(&b.addInstallArtifact(measure, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
 }
 
 const live_filters = [_][]const u8{"tts_bluemagpie_v2 "};

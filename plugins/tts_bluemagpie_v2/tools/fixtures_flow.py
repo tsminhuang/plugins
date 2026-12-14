@@ -35,7 +35,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 SEED = 20261213
 WIDTH, DEPTH, LATENT, COND, IDENT, REC = 1024, 4, 32, 768, 192, 17
@@ -265,9 +265,96 @@ def _write(fh, o) -> None:
         raise TypeError(type(o))
 
 
+def real(out: Path, repo: Path, bundle: Path, weights: Path, score_dir: Path) -> None:
+    """The released flow (FlowV6f, 1024 / 12 / 768 / 32) on the released score stack's own `hard`/`context` for the
+    real sentence plan (`fixtures_score.py --weights`, case `real`)."""
+    import json
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import fixtures_real
+
+    fixtures_real.bootstrap(repo)
+    FlowConditionsV2, guidance_at, FlowV6f, with_rec, fast_flow, tail_weights, silence = reference(repo)
+    state = load_file(str(weights / "renderer.safetensors"))
+    flow_state = {k[len("flow."):]: v for k, v in state.items() if k.startswith("flow.")}
+    flow = FlowV6f(latent_dim=32, width=1024, depth=12, condition_dim=768,
+                   identity_dim=256, history_frames=32, history_injection="late")
+    flow.rec_in = nn.Sequential(nn.Linear(2 * REC, 1024), nn.SiLU(), nn.Linear(1024, 1024))
+    flow.register_buffer("rec_mean", torch.zeros(REC))
+    flow.register_buffer("rec_sd", torch.ones(REC))
+    flow.load_state_dict(flow_state)
+    flow.eval().requires_grad_(False)
+    save_file({f"flow.{k}": v.detach().contiguous() for k, v in flow.state_dict().items()},
+              str(out / "flow.safetensors"))
+
+    recorded = json.loads((score_dir / "score.json").read_text())
+    hard = torch.tensor(recorded["outputs"]["real.hard"])
+    ctx = torch.tensor(recorded["outputs"]["real.context"])
+    frames = hard.shape[1]
+    valid = torch.ones(1, frames, dtype=torch.bool)
+    z = torch.randn(1, frames, 32, generator=torch.Generator().manual_seed(SEED))
+    style = fixtures_real.style()[None]
+    cond = FlowConditionsV2(hard=hard, context=ctx, style=style, style_mask=torch.ones(1, dtype=torch.bool))
+    inputs = {"z": z.tolist(), "hard": hard.tolist(), "context": ctx.tolist(), "valid": valid.int().tolist(),
+              "style": style.reshape(1, -1).tolist(), "style_mask": [1]}
+    t_values = (0.0, 0.5)
+    with torch.no_grad():
+        case = {"name": "real", "frames": frames, "t": list(t_values), "inputs": inputs,
+                "velocity": [flow(z, torch.tensor([t]), cond, valid).tolist() for t in t_values]}
+
+    un = FlowConditionsV2(hard=torch.zeros_like(hard), context=torch.zeros_like(ctx), style=style,
+                          style_mask=torch.zeros(1, dtype=torch.bool))
+    case["samples"] = []
+    for label in ("euler", "tail"):
+        z0 = torch.randn(1, frames, 32, generator=torch.Generator().manual_seed(SEED + 7))
+        extra = {}
+        guidance = CFG
+        if label == "tail":
+            units = [(u[0], u[1]) for u in fixtures_real.plan(bundle, weights)["units"]]
+            w = tail_weights(units, frames, TAIL_SECONDS)
+            gv = torch.tensor(w, dtype=torch.float32)[None, :, None]
+            guidance = CFG + (min(TAIL_SCALE, CFG) - CFG) * gv
+            extra = dict(tail=TAIL_SCALE, seconds=TAIL_SECONDS, after_ticks=round(TAIL_AFTER * 100),
+                         ramp=TAIL_RAMP, min_pause=TAIL_PAUSE, ticks=[u[1] for u in units],
+                         silence=[1 if u[0] == silence else 0 for u in units])
+        with torch.no_grad():
+            zt = fast_flow.sample(flow, cond, un, valid, 2, guidance, z0)
+        case["samples"].append({"name": label, "steps": 2, "guidance": str(CFG), **extra,
+                                "z0": z0.tolist(), "latent": zt.tolist()})
+
+    specs = (str(CFG), "linear:2.5:1.1", "interval:2.5:0.25:0.75")
+    guidance_plans = [{"spec": s_, "steps": 2,
+                       "values": [guidance_at(parse_spec(s_), k, 2) for k in range(2)],
+                       "rows": [guidance_at(parse_spec(s_), k, 2) for k in range(2)]}
+                      for s_ in specs]
+    fixture = {
+        "module": "flow",
+        "reference": "OpenFormosa/BlueMagpie-TTS-v2@458703a485",
+        "weight_source": "checkpoint",
+        "weights": "flow.safetensors",
+        "geometry": {"latent_dim": 32, "width": 1024, "depth": 12, "condition_dim": 768,
+                     "identity_dim": 192, "rec_cols": REC},
+        "cases": [case],
+        "guidance": guidance_plans,
+        "tail": [],
+        "plans": guidance_plans,
+    }
+    write_json(out / "flow.json", fixture)
+    print(f"wrote {out / 'flow.json'}: {frames} frames, {len(flow_state)} flow tensors")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
     ap.add_argument("--repo", type=Path, default=Path.home() / "tmp/bluemagpie-v2/repo")
+    ap.add_argument("--bundle", type=Path, default=None)
+    ap.add_argument("--weights", type=Path, default=None)
+    ap.add_argument("--score", type=Path, default=Path("/tmp/bm/v2/fxr/score"))
     args = ap.parse_args()
-    main(args.out, args.repo)
+    if args.weights is not None:
+        if args.bundle is None:
+            raise SystemExit("--weights needs --bundle")
+        args.out.mkdir(parents=True, exist_ok=True)
+        real(args.out, args.repo, args.bundle, args.weights, args.score)
+    else:
+        main(args.out, args.repo)

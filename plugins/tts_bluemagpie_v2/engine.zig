@@ -1285,7 +1285,9 @@ test "tts_bluemagpie_v2 engine: the composition matches torch" {
         ids[0] = 1;
         ids[1] = 2;
         const text = "aa";
-        const good = [_]Unit{.{ .symbol = "zh_001", .timing = "zh_001", .token = 1, .word_end = true, .char_a = 0, .char_b = 1 }};
+        // A symbol both tables carry: `zh_001` in the scratch fixture's six, `a` in the released 614/316.
+        const sym = if (renderer.get("a") != null and timing_vocab.get("a") != null) "a" else "zh_001";
+        const good = [_]Unit{.{ .symbol = sym, .timing = sym, .token = 1, .word_end = true, .char_a = 0, .char_b = 1 }};
         chunks[0] = .{ .text = text, .prompt_ids = ids, .shift = 0, .prefix_token = 1, .units = &good };
         const b = request.Body{ .text = "x", .steps = 8, .voice_source = .none };
         var outr: std.ArrayList(f32) = .empty;

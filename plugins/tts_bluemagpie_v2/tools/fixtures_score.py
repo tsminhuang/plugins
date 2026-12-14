@@ -101,11 +101,12 @@ def bits(t):
     return t.to(torch.uint8).tolist()
 
 
-def case(name, units, system, seed, out_inputs, out_outputs):
-    batch = gen_v5.controls(units, VOCAB, 'cpu')
+def case(name, units, system, seed, out_inputs, out_outputs, states=None, vocab=None):
+    batch = gen_v5.controls(units, VOCAB if vocab is None else vocab, 'cpu')
     ticks = batch['phone_units'].shape[1]
-    g = torch.Generator().manual_seed(seed)
-    states = torch.randn(1, len(units), HIDDEN, generator=g) * 0.5
+    if states is None:
+        g = torch.Generator().manual_seed(seed)
+        states = torch.randn(1, len(units), HIDDEN, generator=g) * 0.5
     rb = dict(batch, barbet_states=states, barbet_lengths=torch.tensor([len(units)]))
     c = model_v2.conditions_v2(system, rb)
     assert c.hard.shape == (1, (ticks + 1) // 2, WIDTH) and c.context.shape == c.hard.shape
@@ -193,9 +194,132 @@ def main(out: Path) -> None:
         'inputs': inputs,
         'outputs': outputs,
         'controls': controls,
+        'cases': {'served': 'odd37', 'direct': 'even40', 'uncond': 'uncond40'},
     }))
     print(f'wrote {out / "score.json"} and score.safetensors ({len(state)} tensors)')
 
 
+# ── the real weights ──
+
+
+def real_models(weights: Path):
+    """The released modules: the renderer file's `score.*`/`microtiming.*`/`bridge.*` and the base file's
+    `conditioner.adapter.*`, at the release geometry (768 / 7 / 614 / 1024 / 1536)."""
+    from safetensors.torch import load_file
+
+    c = config()
+    score = ScoreEncoder(phone_vocab=PHONES, width=WIDTH, depth=DEPTH)
+    micro = MicroTimingEncoder(WIDTH, WIDTH)
+    bridge = AcousticBridge(HIDDEN, WIDTH)
+    cond = BarbetConditioner(HIDDEN, ADAPTER)
+    renderer = load_file(str(weights / 'renderer.safetensors'))
+    base = load_file(str(weights / 'base.safetensors'))
+    for prefix, module in (('score.', score), ('microtiming.', micro), ('bridge.', bridge)):
+        state = {k[len(prefix):]: v for k, v in renderer.items() if k.startswith(prefix)}
+        module.load_state_dict(state)
+    cond.adapter.load_state_dict({k[len('conditioner.adapter.'):]: v for k, v in base.items()
+                                  if k.startswith('conditioner.adapter.')})
+    for m in (score, micro, bridge, cond):
+        m.eval().requires_grad_(False)
+    return c, score, micro, bridge, cond
+
+
+def real(out: Path, bundle: Path, weights: Path) -> None:
+    """The same recording on the released weights: a real sentence's phone plan and the real Barbet states."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import fixtures_real  # noqa: PLC0415
+
+    fixtures_real.bootstrap(REPO)
+    plan = fixtures_real.plan(bundle, weights)
+    vocab = json.loads((weights / 'vocab.json').read_text())['renderer']
+    cfg, score, micro, bridge, cond = real_models(weights)
+    system = System(cfg, score, micro, bridge, cond)
+    units = [tuple(u) for u in plan['units']]
+    inputs, outputs = {}, {}
+    case('real', units, system, 0, inputs, outputs, states=plan['states'][None], vocab=vocab)
+    # A second pass through the cells with the trailing silence one tick shorter: an odd cell count, so the
+    # micro-timing fold's padding branch runs on the real plan.
+    odd = [list(u) for u in units]
+    if odd[-1][0] == '<silence>' and odd[-1][1] > 1:
+        odd[-1][1] -= 1
+    case('realodd', [tuple(u) for u in odd], system, 0, inputs, outputs, states=plan['states'][None], vocab=vocab)
+
+    # The false-mask pass on the same 107-cell twin the Zig test loads directly, so the masks line up.
+    false_mask = torch.zeros_like(torch.as_tensor(inputs['realodd.control_mask']))
+    rb = dict(gen_v5.controls([tuple(u) for u in odd], vocab, 'cpu'),
+              barbet_states=plan['states'][None], barbet_lengths=torch.tensor([len(units)]))
+    rb['control_mask'] = false_mask
+    c = model_v2.conditions_v2(system, rb)
+    un = replace(c, hard=torch.zeros_like(c.hard), context=torch.zeros_like(c.context))
+    inputs['uncond.control_mask'] = bits(false_mask)
+    inputs['uncond.phone_units'] = rb['phone_units'].tolist()
+    inputs['uncond.barbet_states'] = plan['states'][None].tolist()
+    inputs['uncond.barbet_lengths'] = [len(odd)]
+    outputs['uncond.hard'] = un.hard.tolist()
+    outputs['uncond.context'] = un.context.tolist()
+    outputs['uncond.masked_hard'] = c.hard.tolist()
+    outputs['uncond.masked_context'] = c.context.tolist()
+
+    torch.manual_seed(303)
+    states = plan['states'][:5][None]
+    index = torch.tensor([[0, 0, 2, 1, 4, 3, 3]], dtype=torch.long)
+    mask = torch.tensor([[True, True, False, True, True, True, True]])
+    with torch.no_grad():
+        b_out = bridge(states, index, mask)
+    inputs['bridge.states'], inputs['bridge.index'], inputs['bridge.mask'] = states.tolist(), index.tolist(), bits(mask)
+    outputs['bridge.output'] = b_out.tolist()
+
+    cstates = plan['states'][:6][None]
+    lengths = torch.tensor([4])
+    with torch.no_grad():
+        c_out = cond(cstates, lengths)
+    inputs['conditioner.states'], inputs['conditioner.lengths'] = cstates.tolist(), lengths.tolist()
+    outputs['conditioner.output'] = c_out.tolist()
+
+    ctl = gen_v5.controls(units, vocab, 'cpu')
+    controls = {
+        'units': [[s_, t, st] for s_, t, st in units],
+        'vocab': vocab,
+        'phones': ctl['phones'].tolist(), 'languages': ctl['languages'].tolist(), 'tones': ctl['tones'].tolist(),
+        'stress': ctl['stress'].tolist(), 'scalars': ctl['scalars'].tolist(), 'phone_units': ctl['phone_units'].tolist(),
+        'control_mask': bits(ctl['control_mask']), 'latent_mask': bits(ctl['latent_mask']),
+        'barbet_lengths': ctl['barbet_lengths'].tolist(),
+    }
+
+    state = {}
+    for prefix, module in (('score', score), ('microtiming', micro), ('bridge', bridge)):
+        state.update({f'{prefix}.{k}': v.contiguous() for k, v in module.state_dict().items()})
+    state.update({f'conditioner.adapter.{k}': v.contiguous() for k, v in cond.adapter.state_dict().items()})
+    out.mkdir(parents=True, exist_ok=True)
+    save_file(state, str(out / 'score.safetensors'))
+    (out / 'score.json').write_text(json.dumps({
+        'module': 'score',
+        'reference': f'OpenFormosa/BlueMagpie-TTS-v2@{REVISION}',
+        'weight_source': 'checkpoint',
+        'sentence': plan['sentence'],
+        'weights': 'score.safetensors',
+        'geometry': {'score_width': WIDTH, 'score_depth': DEPTH, 'phone_rows': PHONES, 'adapter_width': ADAPTER,
+                     'hidden': HIDDEN, 'tick_hz': 100, 'latent_hz': 50, 'unit_stride': 2},
+        'inputs': inputs,
+        'outputs': outputs,
+        'controls': controls,
+        'cases': {'served': 'real', 'direct': 'realodd', 'uncond': 'uncond'},
+    }))
+    print(f'wrote {out / "score.json"} and score.safetensors ({len(state)} tensors); {len(units)} units, '
+          f'{ctl["phones"].numel()} cells, sentence {plan["sentence"]!r}')
+
+
 if __name__ == '__main__':
-    main(Path(sys.argv[1]))
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument('out', type=Path, nargs='?', default=Path('/tmp/bm/v2/fx/score'))
+    ap.add_argument('--bundle', type=Path, default=None)
+    ap.add_argument('--weights', type=Path, default=None)
+    a = ap.parse_args()
+    if a.weights is not None:
+        if a.bundle is None:
+            raise SystemExit('--weights needs --bundle for the dictionary and the timing model')
+        real(a.out, a.bundle, a.weights)
+    else:
+        main(a.out)

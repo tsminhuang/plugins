@@ -300,6 +300,7 @@ class Composer:
         self.fast_flow = mods[8]
         self.sil = "<silence>"
         self.mu = mods[9]
+        self.renderer = RENDERER
 
     # `_prepare`'s plan: timing model -> lock_tempo -> plan_chunk -> odd tick patch -> fade
     def plan(self, chunk, emb, style, style_mask, rate, end_ticks, total, fit="fill"):
@@ -326,26 +327,33 @@ class Composer:
             "tempo_mask": torch.tensor([False]),
         }
         text = chunk["text"]
-        noise = Rng(seed_timing(text)).normal_array((1, n_pos, 2))
-        x = torch.as_tensor(noise * 0.8)
-        steps = 16
-        with torch.no_grad():
-            for k in range(steps):
-                t = torch.full((1,), k / steps)
-                x = x + self.tf.velocity(b, x, t).float() / steps
-        import timing_flow as tf_ref
+        if getattr(self, "tm", None) is not None:
+            with torch.no_grad():
+                dur_t, pause_t = self.tm.plan(b)
+            dur = dur_t[0].numpy()
+            pause = pause_t[0].numpy()
+        else:
+            noise = Rng(seed_timing(text)).normal_array((1, n_pos, 2))
+            x = torch.as_tensor(noise * 0.8)
+            steps = 16
+            with torch.no_grad():
+                for k in range(steps):
+                    t = torch.full((1,), k / steps)
+                    x = x + self.tf.velocity(b, x, t).float() / steps
+            import timing_flow as tf_ref
 
-        dur = ((x[..., 0] * tf_ref.S_D + torch.as_tensor(self.mu)[b["ids"].clamp_max(len(self.mu) - 1)]).exp() / 1.0).round().clamp(2, 80).long() * (b["ids"] != len(SYMS))
-        p_ = torch.expm1((x[..., 1] * tf_ref.S_P + tf_ref.P0).clamp(max=6.0))
-        pause = torch.where(p_ >= 2.0, (p_ / 1.0).round().clamp(3, 150), torch.zeros_like(p_)).long()
-        last = int(b["mask"].sum(1) - 1)
-        pause[0, 0] = pause[0, 0].clamp(25, 28)
-        pause[0, last] = pause[0, last].clamp(25, 28)
-        dur = (dur * b["mask"]).numpy()[0]
-        pause = (pause * b["mask"]).numpy()[0]
+            dur = ((x[..., 0] * tf_ref.S_D + torch.as_tensor(self.mu)[b["ids"].clamp_max(len(self.mu) - 1)]).exp() / 1.0).round().clamp(2, 80).long() * (b["ids"] != len(SYMS))
+            p_ = torch.expm1((x[..., 1] * tf_ref.S_P + tf_ref.P0).clamp(max=6.0))
+            pause = torch.where(p_ >= 2.0, (p_ / 1.0).round().clamp(3, 150), torch.zeros_like(p_)).long()
+            last = int(b["mask"].sum(1) - 1)
+            pause[0, 0] = pause[0, 0].clamp(25, 28)
+            pause[0, last] = pause[0, last].clamp(25, 28)
+            dur = (dur * b["mask"]).numpy()[0]
+            pause = (pause * b["mask"]).numpy()[0]
 
-        tempo_cal = 0.075 * (1 - 0.8**2)
-        standin = types.SimpleNamespace(tempo=None, tempo_cal=tempo_cal, tempo_stats=None, tmu=None)
+        tempo_cal = self.tempo_cal if getattr(self, "tm", None) is not None else 0.075 * (1 - 0.8**2)
+        standin = types.SimpleNamespace(tempo=None, tempo_cal=tempo_cal,
+                                        tempo_stats=getattr(self, "stats", None), tmu=getattr(self, "mu_real", None))
         dur, pause = self.lock(standin, ids, dur.astype(np.int64), pause.astype(np.int64), rate)
 
         phones = [u[0] for u in units]
@@ -386,7 +394,7 @@ class Composer:
         ulist = self.units_list(chunk, plan)
         import gen_v5
 
-        rb = gen_v5.controls(ulist, RENDERER, "cpu")
+        rb = gen_v5.controls(ulist, self.renderer, "cpu")
         tk = [u[3] for u in ulist]
         states = hs[torch.as_tensor(tk)][None]
         batch = dict(rb, barbet_states=states, barbet_lengths=torch.tensor([len(ulist)]),
@@ -807,11 +815,218 @@ def _write(fh, o) -> None:
         raise TypeError(type(o))
 
 
+
+
+def real(out: Path, repo: Path, bundle: Path, weights: Path, plugin: Path) -> None:
+    """The released system end to end on the real sentence: real score stack, flow, v7 timing, voice prior, decoder
+    and AudioSeal, two Euler steps. The watermark and Barbet states are the released files and the recorded run."""
+    import importlib.util as _ilu
+    import json
+
+    tools = load_tools(plugin, repo)
+    fn_ns, lock_tempo = engine_functions(repo)
+    CausalVocosDecoder = decode_reference(repo)
+    voice_ref = voice_reference(repo)
+    sys.path.insert(0, str(plugin / "tools"))
+    import fixtures_real
+
+    fixtures_real.bootstrap(repo)
+    import timing as timing_ref  # noqa: E402
+    from timing_v7 import TimingModel7, mu_table, vocabulary_of  # noqa: E402
+    from model_v6 import build_system_v6  # noqa: E402
+    from safetensors.torch import load_file  # noqa: E402
+
+    renderer = load_file(str(weights / "renderer.safetensors"))
+    system, meta, vocab = build_system_v6({k: v for k, v in renderer.items()})
+    system.eval().requires_grad_(False)
+    flow = system.flow
+
+    ck = torch.load(bundle / "timing_speech.pt", map_location="cpu", weights_only=True)
+    tm = TimingModel7(ck["ema"]["phone.weight"].shape[0] - 1, **ck["config"]).eval()
+    tm.load_state_dict(ck["ema"])
+    tvocab = vocabulary_of(tm)
+    st = json.loads((bundle / "tables/logdur_v7.json").read_text())
+    st["mu"].update(json.loads((bundle / "tables/tl_logdur.json").read_text())["mu"])
+    mu = mu_table(tvocab, st)
+
+    po = voice_ref.VoicePrior(width=1024, depth=8).eval()
+    po.load_state_dict(torch.load(bundle / "voice_prior.pt", map_location="cpu", weights_only=True)["ema"])
+    po.requires_grad_(False)
+
+    ccodec = torch.load(bundle / "codec32_semantic_vae.pt", map_location="cpu", weights_only=False, mmap=True)
+    da = ccodec["args"]
+    dec_state = {k[len("decoder."):]: v.float() for k, v in ccodec["G_ema"].items() if k.startswith("decoder.")}
+    dec = CausalVocosDecoder(latent_dim=da["latent_dim"], dim=da["dim"], inter=da["inter"], n50=da["n50"],
+                            n100=da["n100"], latent_mean=dec_state["latent_mean"], latent_std=dec_state["latent_std"],
+                            window=da.get("window", "centered-past"))
+    dec.load_state_dict(dec_state)
+    dec.eval().requires_grad_(False)
+
+    wm_gen = audio_seal().load_generator(str(bundle / "watermark/generator.pth"), nbits=16).eval()
+    wm_state = torch.load(bundle / "watermark/generator.pth", map_location="cpu", weights_only=False)["model"]
+
+    hidden = fixtures_real.barbet_hidden()
+    plan = fixtures_real.plan(bundle, weights)
+    states = {plan["sentence"]: hidden}
+    phone_stats = json.loads((bundle / "tables/phone_stats.json").read_text())["phones"]
+    elasticity = {s: float(np.clip(phone_stats[s][2], 0.4, 1.5)) if s in phone_stats else 1.0 for s in vocab}
+
+    composer = Composer((None, system.score, system.microtiming, system.bridge, system.conditioner, None, flow,
+                         system, tools["fixtures_flow"].reference(repo)[4], mu), fn_ns, lock_tempo, states, po, dec, wm_gen)
+    composer.tvocab = tvocab
+    composer.sil = "<silence>"
+    composer.tm = tm
+    composer.renderer = vocab
+    composer.stats = st
+    composer.mu_real = mu
+    composer.tempo_cal = 0.075
+
+    sentence = plan["sentence"]
+    units, rows = [], []
+    for (sym, ticks, _), row in zip(plan["units"], plan["rows"]):
+        if sym == "<silence>":
+            continue
+        units.append([sym, sym, 1 + (len(units) % (len(hidden) - 1)), True, 0, len(sentence)])
+        rows.append(row)
+    # `engine.py`/timing.py:38: a unit ends a word exactly when its bound token differs from the next one.
+    for k, u in enumerate(units):
+        u[3] = 1 if k + 1 == len(units) or units[k + 1][2] != u[2] else 0
+    chunk = {"states": sentence, "text": sentence, "shift": 0, "prefix_token": 1, "units": units,
+             "spans": [], "pauses": [], "lead": None, "first": True, "start": None}
+
+    body = dict(seed=0, steps=2, cfg=2.5, rate=1.0, tail="off", end_pause=0.3, duration=None, fit="auto")
+    knobs = dict(steps=2, cfg=2.5, rate=1.0, tail=None, end_pause=0.3)
+    p = composer.plan(chunk, None, torch.zeros(1, 2, STATE), False, knobs["rate"], 30, None)
+    T = p["ticks"] // 2
+    z0 = torch.as_tensor(Rng(seed_flow(0, 0)).normal_array((1, T, 32)))
+    y, stages = composer.render_chunk(chunk, None, torch.zeros(1, 2, STATE), False, knobs, p, z0 * 1.0)
+    stages.update(dur=p["dur"].tolist(), pause=p["pause"].tolist(), stress=p["stress"].tolist(),
+                  ticks=p["ticks"], fade=p["fade"], z0=z0[0].numpy())
+    before = np.asarray(y, np.float32)
+    with torch.no_grad():
+        x = torch.as_tensor(before, dtype=torch.float32).view(1, 1, -1)
+        wm_arr = wm_gen.get_watermark(x, 16000, message=bits(MODEL_ID))
+        after = (x + wm_arr).clamp_(-1, 1).view(-1).numpy()
+
+    tensors = {}
+    for prefix, module in (("score.", system.score), ("microtiming.", system.microtiming),
+                           ("bridge.", system.bridge), ("conditioner.", system.conditioner)):
+        for k, v in module.state_dict().items():
+            tensors[prefix + k] = v.detach().float().contiguous()
+    for k, v in flow.state_dict().items():
+        tensors["flow." + k] = v.detach().float().contiguous()
+    for k, v in tm.state_dict().items():
+        tensors[k] = v.detach().float().contiguous()
+    for k, v in po.state_dict().items():
+        tensors["prior." + k] = v.detach().float().contiguous()
+    for k, v in dec.state_dict().items():
+        tensors["decoder." + k] = v.detach().float().contiguous()
+    for k, v in wm_state.items():
+        tensors["wm." + k] = v.detach().float().contiguous()
+    out.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(out / "engine.safetensors"))
+
+    # The host-side sections (seeded stream, assembly, fades, knobs), the same rules the MLX-free replay reads.
+    rng_cases = [{"seed": sd, "count": 400, "normal": Rng(sd).normal_array(400).tolist()}
+                 for sd in (0, 7, 12345, seed_prior(0), seed_timing(sentence))]
+    g = torch.Generator().manual_seed(SEED + 9)
+    assemble = {"cases": [
+        {"name": "append", "chunks": [{"wav": (0.1 * torch.randn(50, generator=g)).tolist(), "start": None},
+                                      {"wav": (0.1 * torch.randn(70, generator=g)).tolist(), "start": None}], "duration": None},
+        {"name": "pad", "chunks": [{"wav": (0.1 * torch.randn(40, generator=g)).tolist(), "start": None}], "duration": 0.01},
+        {"name": "overwrite", "chunks": [{"wav": [0.5] * 30, "start": None},
+                                         {"wav": (0.2 * torch.randn(10, generator=g)).tolist(), "start": 0.0005}], "duration": None},
+    ]}
+    for c in assemble["cases"]:
+        arr, cursor = np.zeros(0, np.float32), 0
+        for ch in c["chunks"]:
+            yy = np.asarray(ch["wav"], np.float32)
+            if ch["start"] is not None:
+                cursor = max(cursor, int(round(ch["start"] * 16000)))
+            if cursor > len(arr):
+                arr = np.pad(arr, (0, cursor - len(arr)))
+            arr = np.concatenate([arr[:cursor], yy])
+            cursor += len(yy)
+        if c["duration"] is not None:
+            want = int(round(c["duration"] * 16000))
+            arr = np.pad(arr, (0, max(0, want - len(arr))))[:max(want, cursor)]
+        c["out"] = arr.tolist()
+    wav = (0.3 * np.cos(np.arange(400) * 0.05)).astype(np.float32)
+    fade_cases = [{"samples": n, "wav": wav.tolist(), "out": fn_ns["fade_end"](wav.copy(), 0, len(wav), n).tolist()}
+                  for n in (0, 160, 5000)]
+    knobs_cases = []
+    for fit, naturals, window, fill in (("auto", [30, 40], 1.2, False), ("fill", [30, 40], 1.2, False),
+                                        ("max", [100, 100], 1.0, False), ("auto", [100, 100], 1.0, False),
+                                        ("auto", [30, 40], None, False)):
+        w = None if window is None else int(round(window * 100))
+        nat = sum(naturals)
+        totals = [None] * len(naturals)
+        if window is not None:
+            mode = "fill" if fill and fit == "auto" else fit
+            if nat > w or mode == "fill" or (mode == "auto" and nat >= 0.8 * w):
+                left = w - w % 2
+                for k, n in enumerate(naturals):
+                    totals[k] = left if k + 1 == len(naturals) else int(round(w * n / nat / 2)) * 2
+                    left -= totals[k]
+        knobs_cases.append({"natural": naturals, "window": window, "fill": fill, "fit": fit, "totals": totals,
+                            "last_pause": 30, "end_ticks": 30, "total": None, "fade_samples": 1600})
+    bodies = []
+    for bb in ({"input": "x"}, {"input": "x", "seed": 2, "steps": 4, "cfg": 1.5, "rate": 0.8,
+                                "tail_guidance": "1.0:0.5", "end_pause": 0.2, "duration": 1.5, "fit": "max"}):
+        bodies.append({"json": json.dumps(bb), "rate": bb.get("rate", 1.0), "steps": bb.get("steps", 8),
+                       "cfg": bb.get("cfg", 2.5), "tail_scale": 1.0, "tail_seconds": 0.2 if "tail_guidance" not in bb else 0.5,
+                       "end_ticks": 30 if "end_pause" not in bb else 20, "duration": bb.get("duration")})
+
+    doc = {
+        "module": "engine",
+        "reference": {"repo": "OpenFormosa/BlueMagpie-TTS-v2", "rev": REF_REV,
+                      "barbet": str(Path.home() / "tmp/bluemagpie-v2/barbet")},
+        "weight_source": "checkpoint",
+        "weights": "engine.safetensors",
+        "geometry": {"condition_dim": 768, "score_depth": 7, "phone_rows": len(vocab), "adapter": 1024,
+                     "flow_width": 1024, "flow_depth": 12, "latent_dim": 32,
+                     "timing_vocab": len(tvocab), "timing_d": 384, "timing_layers": 6, "timing_heads": 6,
+                     "prior_width": 1024, "prior_depth": 8,
+                     "decode": {"dim": 1024, "inter": 3072, "n50": 4, "n100": 12, "n_fft": 640, "hop": 160}},
+        "timing_flow": False,
+        "timing_temperature": 1.0,
+        "renderer_vocab": vocab,
+        "timing_vocab": tvocab,
+        "elasticity": elasticity,
+        "states": {sentence: hidden.tolist()},
+        "rng": {"cases": rng_cases},
+        "assemble": assemble,
+        "fade": {"cases": fade_cases},
+        "knobs": {"cases": knobs_cases},
+        "bodies": {"cases": bodies},
+        "cases": [{
+            "name": "real", "body": body, "voice": "none",
+            "chunks": [{"prompt_ids": json.loads((Path("/tmp/bm/v2/fx/barbet/barbet.json")).read_text())["states"]["plain_zh"]["ids"],
+                        "states": sentence, "shift": 0, "prefix_token": 1, "text": sentence, "units": units,
+                        "spans": [], "pauses": [], "lead": None, "first": True, "start": None,
+                        "expected": stages}],
+            "voice_expected": {"emb": None},
+            "out_before_watermark": before.tolist(),
+            "out": after.tolist(),
+        }],
+    }
+    write_json(out / "engine.json", doc)
+    print(f"wrote {out/'engine.json'} and engine.safetensors: {len(units)} units, {p['ticks']} ticks, "
+          f"{len(after)} samples, {len(tensors)} tensors")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
     ap.add_argument("--repo", type=Path, default=Path.home() / "tmp/bluemagpie-v2/repo")
     ap.add_argument("--barbet", type=Path, default=Path("/tmp/bm/v2/fx/barbet/barbet.json"))
     ap.add_argument("--plugin", type=Path, default=Path(__file__).resolve().parents[1])
+    ap.add_argument("--bundle", type=Path, default=None)
+    ap.add_argument("--weights", type=Path, default=None)
     a = ap.parse_args()
-    main(a.out, a.repo, a.barbet, a.plugin)
+    if a.weights is not None:
+        if a.bundle is None:
+            raise SystemExit("--weights needs --bundle")
+        real(a.out, a.repo, a.bundle, a.weights, a.plugin)
+    else:
+        main(a.out, a.repo, a.barbet, a.plugin)

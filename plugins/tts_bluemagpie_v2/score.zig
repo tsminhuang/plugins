@@ -368,6 +368,17 @@ fn caseTensor(fx: *ops.Fixture, section: []const u8, comptime fmt: []const u8, a
     return fx.tensor(section, name);
 }
 
+/// `fx.cases.<which>`, or `fallback` for a fixture written before the names were recorded.
+fn caseName(fx: *ops.Fixture, which: []const u8, fallback: []const u8) ![]const u8 {
+    const cases = fx.root.object.get("cases") orelse return fallback;
+    if (cases != .object) return error.BadFixture;
+    const v = cases.object.get(which) orelse return fallback;
+    return switch (v) {
+        .string => |s| s,
+        else => error.BadFixture,
+    };
+}
+
 fn caseBatch(g: *ops.Graph, fx: *ops.Fixture, name: []const u8, mask: ?ops.Tensor) Error!Batch {
     const mask_t = mask orelse try caseTensor(fx, "inputs", "{s}.control_mask", .{name});
     return .{
@@ -410,29 +421,34 @@ test "tts_bluemagpie_v2 score: the frozen stack matches torch on the fixture" {
     var g = ops.Graph.init(a, s);
     defer g.deinit();
 
-    // 37 cells: odd, so the micro-timing fold pads the last frame. This case takes the serve path too — the fixture's
-    // plan through `cells` and `batch` — so the parity below covers the cell building, not only the tensors.
+    // The fixture names its own cases so one recording shape serves both the scratch geometry and the release's real
+    // sentence: `served` goes through the plan (`cells` + `batch`), `direct` is loaded as tensors, `uncond` is the
+    // false-mask pass. The scratch fixture's served plan is 37 cells (odd, the micro-timing fold pads the last frame);
+    // the real plan is 108 (even) with a 107-cell (odd) twin, so both branches run on real weights.
+    const served_name = try caseName(&fx, "served", "odd37");
+    const direct_name = try caseName(&fx, "direct", "even40");
+    const uncond_name = try caseName(&fx, "uncond", "uncond40");
     var plan = try cells_file.parse(a, fx.root);
     defer plan.deinit();
     var oc = try cells_file.cells(a, plan.units, &plan.vocab);
     defer oc.deinit(a);
     var odd = try batch(&g, &oc);
-    odd.barbet_states = try ops.array(&g, try caseTensor(&fx, "inputs", "odd37.barbet_states", .{}), .float32);
+    odd.barbet_states = try ops.array(&g, try caseTensor(&fx, "inputs", "{s}.barbet_states", .{served_name}), .float32);
     const odd_c = try stack.conditions(&g, odd);
-    const d_odd = @max(try compare(&g, &fx, "odd37", "hard", odd_c.hard), try compare(&g, &fx, "odd37", "context", odd_c.context));
+    const d_odd = @max(try compare(&g, &fx, served_name, "hard", odd_c.hard), try compare(&g, &fx, served_name, "context", odd_c.context));
 
-    const even = try caseBatch(&g, &fx, "even40", null); // 40 cells: even, no padding
+    const even = try caseBatch(&g, &fx, direct_name, null);
     const even_c = try stack.conditions(&g, even);
-    const d_even = @max(try compare(&g, &fx, "even40", "hard", even_c.hard), try compare(&g, &fx, "even40", "context", even_c.context));
+    const d_even = @max(try compare(&g, &fx, direct_name, "hard", even_c.hard), try compare(&g, &fx, direct_name, "context", even_c.context));
 
     // The unconditional pass: a false cell mask leaves `hard` at exactly zero, the bridge's context untouched, and
     // the engine then zeroes both.
-    const off = try caseBatch(&g, &fx, "even40", try caseTensor(&fx, "inputs", "uncond40.control_mask", .{}));
+    const off = try caseBatch(&g, &fx, direct_name, try caseTensor(&fx, "inputs", "{s}.control_mask", .{uncond_name}));
     const off_c = try stack.conditions(&g, off);
     const un_c = try stack.conditionsUnconditional(&g, off);
     const d_off = @max(
-        @max(try compare(&g, &fx, "uncond40", "masked_hard", off_c.hard), try compare(&g, &fx, "uncond40", "masked_context", off_c.context)),
-        @max(try compare(&g, &fx, "uncond40", "hard", un_c.hard), try compare(&g, &fx, "uncond40", "context", un_c.context)),
+        @max(try compare(&g, &fx, uncond_name, "masked_hard", off_c.hard), try compare(&g, &fx, uncond_name, "masked_context", off_c.context)),
+        @max(try compare(&g, &fx, uncond_name, "hard", un_c.hard), try compare(&g, &fx, uncond_name, "context", un_c.context)),
     );
 
     // The bridge's gather on the time axis, with repeated and skipped unit rows and one masked frame.
