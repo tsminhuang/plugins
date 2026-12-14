@@ -13,4 +13,5 @@ comptime {
     _ = @import("timing.zig");
     _ = @import("watermark.zig");
     _ = @import("heads.zig");
+    _ = @import("campplus.zig");
 }
