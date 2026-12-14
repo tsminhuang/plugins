@@ -239,16 +239,40 @@ fn asBatch(g: *Graph, x: Array) Error!Array {
     };
 }
 
+/// One layer at a time: the step's tensors live in a child scope of `g`, its result is materialised before that scope
+/// ends, and the previous result is released once nothing needs it. MLX is lazy, so without the eval a whole stack's
+/// intermediates would stay alive until the request ends: 6.8 GB of active memory for a 62 s waveform (measured).
 fn run(g: *Graph, steps: []const Step, start: Array) Error!Array {
     var x = start;
-    for (steps) |step| x = switch (step) {
-        .conv => |c| try conv1d(g, x, c),
-        .tr => |c| try convTranspose1d(g, x, c),
-        .res => |r| try residual(g, x, r),
-        .elu => try elu(g, x),
-        .lstm => |l| try lstm(g, x, l),
-    };
+    var owned = false;
+    for (steps) |step| {
+        var sc = g.scope();
+        const y = applyStep(&sc, step, x) catch |err| {
+            sc.deinit();
+            return err;
+        };
+        // A reference the parent keeps: it outlives the child, which frees the step's own tensors below.
+        const r = g.keep(y) catch |err| {
+            sc.deinit();
+            return err;
+        };
+        try mlx.check(mlx.mlx_array_eval(r));
+        sc.deinit();
+        if (owned) g.drop(x);
+        x = r;
+        owned = true;
+    }
     return x;
+}
+
+fn applyStep(g: *Graph, step: Step, x: Array) Error!Array {
+    return switch (step) {
+        .conv => |c| conv1d(g, x, c),
+        .tr => |c| convTranspose1d(g, x, c),
+        .res => |r| residual(g, x, r),
+        .elu => elu(g, x),
+        .lstm => |l| lstm(g, x, l),
+    };
 }
 
 // ── the layers ──

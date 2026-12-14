@@ -417,11 +417,15 @@ pub const Engine = struct {
 
         // ── the watermark, once, on the whole output (`watermark.py:31-48`) ──
         if (out.items.len > 0) {
+            // Its own scope, like every chunk: the stamped waveform is read out before the scope ends, so none of
+            // the generator's tensors reach the caller's graph (6.8 GB of active memory for 62 s before this).
+            var wsc = g.scope();
+            defer wsc.deinit();
             const n: c_int = @intCast(out.items.len);
-            const x = try g.fromSlice(f32, out.items, &.{n});
-            const stamped = try self.wm.apply(g, x, watermark.MODEL_ID);
-            const host = try ops.readF32(g, stamped);
-            defer g.a.free(host);
+            const x = try wsc.fromSlice(f32, out.items, &.{n});
+            const stamped = try self.wm.apply(&wsc, x, watermark.MODEL_ID);
+            const host = try ops.readF32(&wsc, stamped);
+            defer wsc.a.free(host);
             if (host.len != out.items.len) return error.BadShape;
             @memcpy(out.items, host);
         }
