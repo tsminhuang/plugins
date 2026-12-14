@@ -102,25 +102,41 @@ There is no reference audio. `no_reference` picks the conditioning:
 ## Measured
 
 Hardware: Apple M1 Max, 64 GiB, macOS 26. ReleaseFast build. Pack: the V2 MLX pack converted from
-`OpenFormosa/BlueMagpie-TTS-v2`, 4,791,630,386 bytes on disk. Each row is one request through the
-plugin's own `load` then `step`, at the default body (8 steps, `cfg` 2.5) and the default voice, and
-the peak is MLX's above the 2,267 MiB base after the load.
+`OpenFormosa/BlueMagpie-TTS-v2`, 56 files, 4,791,632,103 bytes on disk. Each row is one request
+through the plugin's own `load` then `step`, at the default voice; the default body is 8 steps and
+`cfg` 2.5. The peak is MLX's during `step` above the 2.38 GB that stay resident after the load, and
+the bill is what the plugin reports for the request. One run per row, except `你好`, eight.
 
-| Request | Audio | Step wall | MLX peak over the base | Bill |
+| Request | Audio | Step wall | MLX peak | Bill |
 |---|---|---|---|---|
-| `你好` | 17,600 samples, 1.10 s | 766 ms | 6,217 MiB | 2.207 GB |
-| `你好`, `"no_reference":"prior"` | 15,680 samples, 0.98 s | 570 ms | 6,003 MiB | — |
-| 40 characters | 132,800 samples, 8.30 s | 6,239 ms | 17,540 MiB | 30.10 GB |
-| 100 characters | refused before any GPU work | — | — | — |
+| `你好` | 16,000 samples, 1.00 s | 0.78 to 1.04 s | 2.54 GB | 2.955 GB |
+| `你好`, `"no_reference":"prior"` | 15,040 samples, 0.94 s | 1.57 s | 2.50 GB | 2.955 GB |
+| 40 characters | 136,960 samples, 8.56 s | 2.90 s | 4.38 GB | 7.378 GB |
+| `台` 100 times | 216,320 samples, 13.52 s | 3.60 s | 4.41 GB | 10.266 GB |
+| 420 characters | 1,572,480 samples, 98.28 s | 13.6 s | 6.00 GB | 14.747 GB |
+| 400 characters, `max_chars` 200, `steps` 30 | 874,880 samples, 54.68 s | 39.6 s | 8.90 GB | 28.803 GB |
+| 1000 characters, `max_chars` 200, `steps` 30 | 2,187,200 samples, 136.70 s | 79.2 s | 8.90 GB | 37.205 GB |
 
-The 40-character text is `今天天氣真好，我們一起去公園散步，然後回家吃晚餐，再看一部電影，最後早點休息吧。`
-A dash is a quantity not measured. The 100-character request is refused by name before any GPU work,
-with the log line `request: needs 74139741296 B, the machine grants 65283293184 B`; the grant is the
-machine's `gpu_working_set`.
+The 40-character text is `今天天氣真好，我們一起去公園散步，然後回家吃晚餐，再看一部電影，最後早點休息吧。`;
+the other long rows repeat a short phrase up to their length. Every row's peak is under its bill:
+0.86 of it at the worst and 0.24 on the last row. The last row is the longest request the fields
+allow, and its bill is 57 % of this machine's 65.3 GB grant. A request whose bill is past the grant
+is refused before any GPU work: the 420-character row under an 8 GB grant answers `unsupported`,
+"the request is past this machine's memory", with the log line `request: needs 14747301680 B, the
+machine grants 8388608000 B`. The grant is the machine's `gpu_working_set`.
 
-The load bills 5,026,511,410 B, peaks at 2,669,674,496 B and takes 0.92 to 1.07 s (923 to 936 ms
-through the plugin's `load`). One chunk at the default body holds 1.65 to 1.70 GB per audio second and
-takes about 0.40 to 0.75 s of wall per audio second.
+The load bills 5,026,513,127 B and takes 0.91 s (905 to 909 ms through the plugin's `load`, three
+runs). From 40 characters up, the default body takes 0.14 to 0.34 s of wall per audio second; with
+`steps` 30 and 200-character chunks, 0.58 to 0.72 s. `zig build measure-step -Doptimize=ReleaseFast`
+builds `zig-out/bin/measure-step`; `measure-step <pack dir> <body json> [grant MiB]` prints one row.
+
+Through `mlx-serve` 26.12.2 with the plugin installed, the same requests answer in 1.20 s (`你好`)
+and 2.35 s (the 40-character text), HTTP overhead and the WAV included. Whisper large-v3-turbo (mlx)
+reads back ten WAVs the server returned: the six Mandarin lines with 3 of 85 characters otherwise
+(the first syllable of one, and a Taiwanese word inside a Mandarin sentence) and the English line
+exactly. Three lines are not scored: the two all-Taiwanese ones (`t_tag_short`, `t_tag_long`) and
+`tailo`, whose one Taiwanese word Whisper writes as `大家好`. It writes Taiwanese as Mandarin
+sound-alikes or paraphrases.
 
 Parity with the torch reference on the real weights, as the maximum absolute difference: timing,
 score and flow heads 5.7e-6, 5.7e-6 and 6e-6; the iSTFT decoder at most 1.22e-4; the full engine
@@ -130,11 +146,11 @@ exactly on the corpus.
 
 ## Not measured
 
-- The host's own overhead around `step`.
-- The reference's speed on another runtime, as a comparison.
+- The host's own overhead, beyond the two timings above.
+- The reference's speed on a GPU runtime: the parity runs used torch on the CPU, 58 to 429 s a
+  case, which is no baseline.
 - 8-bit or any other quantized pack; the plugin serves the pack as converted.
-- Requests over the machine's grant, longer than the refusal above.
-- Audio quality, by listening or by ASR, at this build.
+- Audio quality by listening, and by any quality model; the ASR above is intelligibility only.
 
 ## Not supported
 

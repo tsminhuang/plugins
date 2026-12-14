@@ -2,7 +2,8 @@
 //! load's wall and bill, the verdict, the samples, the step's wall, the MLX peak above the loaded model, the bill the
 //! scheduler would reserve and the grant it is judged against.
 //!
-//!     zig build measure-step -- <pack dir> <body json> [grant MiB]
+//!     zig build measure-step -Doptimize=ReleaseFast
+//!     zig-out/bin/measure-step <pack dir> <body json> [grant MiB]
 
 const std = @import("std");
 const kit = @import("mlx_serve");

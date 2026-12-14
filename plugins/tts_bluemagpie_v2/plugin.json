@@ -7,8 +7,11 @@
   "models": [],
   "requires_mlx_serve": ">=26.11.4",
   "fixture": "none",
-  "maintainers": [],
-  "license": "MIT",
+  "maintainers": [
+    "tsminhuang"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/OpenFormosa/BlueMagpie-TTS-v2",
   "test_step": "test",
   "fixture_reason": "the smallest loadable pack is the real 1.5 GiB renderer plus the gated 2 GiB Barbet release; scripts/check.sh runs this plugin's tests and --model instead"
 }

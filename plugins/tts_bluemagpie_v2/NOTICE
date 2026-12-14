@@ -6,9 +6,12 @@ BlueMagpie-TTS V2 model and reference implementation: OpenFormosa
 model, its text front end and its render pipeline is most of this folder; each file's doc comment
 names the reference module and lines it reproduces. `control.zig`, `frontend.zig`,
 `frontend_plan.zig`, `pkuseg.zig`, `mandarin.zig`, `english.zig`, `taiwanese.zig`,
-`taiwanese_ods.zig`, `g2p_zh.zig`, `fst.zig`, `heads.zig`, `tokens.zig`, `timing.zig`, `score.zig`,
-`flow.zig`, `decode.zig`, `voice.zig`, `watermark.zig`, `barbet.zig`, `campplus.zig`,
-`engine.zig` and `engine_plan.zig` are ports of it. `tools/convert_pack.py` and the
+`taiwanese_ods.zig`, `g2p_zh.zig`, `fst.zig`, `heads.zig`, `heads_plan.zig`, `tokens.zig`,
+`tokens_plan.zig`, `timing.zig`, `timing_plan.zig`, `score.zig`, `score_plan.zig`, `flow.zig`,
+`flow_plan.zig`, `decode.zig`, `decode_plan.zig`, `voice.zig`, `voice_plan.zig`, `watermark.zig`,
+`barbet.zig`, `campplus.zig`, `engine.zig` and `engine_plan.zig` are ports of it; the `_plan.zig`
+files are the parts that need no device. `decode_plan.zig` and `voice_plan.zig` rebuild tables from
+their recipes (the periodic Hann window; torchaudio's Kaldi fbank). `tools/convert_pack.py` and the
 `tools/pack_*.py` scripts build the pack from the bundle.
 
 BlueMagpie-TTS V2 weights: the Hugging Face bundle `OpenFormosa/BlueMagpie-TTS-v2` at revision
@@ -17,11 +20,19 @@ BlueMagpie-TTS V2 weights: the Hugging Face bundle `OpenFormosa/BlueMagpie-TTS-v
 `NOTICE.md` says code, documentation and weights are Apache-2.0 except the components below, which
 it names. The plugin loads the pack those weights are converted into and grants no license to them.
 
+Recording condition: the bundle's `tables/rec_presets.json`, 597 bytes, sha256
+b25f5fa94f12d65f16fb9a8b1ed158301bd2400dd6ae2d1df5212188ec604bca (`tables/rec/PROVENANCE.json` in the
+pack), Apache-2.0 with the bundle. `tools/pack_rec.py` writes the pack's `tables/rec/condition.json`
+from its `pristine` preset the way the reference's `Engine.set_rec` resolves it; `config.zig` reads
+the file at load and `engine.zig` hands it to the flow.
+
 Barbet 1B structured SFT: the frozen text encoder. voidful / OpenFormosa
 (https://huggingface.co/OpenFormosa/barbet-1b-structured-sft), Apache-2.0 (`LICENSE`;
 `NOTICE.md`, Copyright 2026 voidful), at commit 25f6d3f1b6e0ce24e14c6f57ea12fc5d461df521
 (`resolved_commit.txt`; `scripts/download_assets.py` downloads it). `barbet.zig` is the port of
-`modeling_barbet.py`; the pack's `model.safetensors` and `tokenizer.json` are the release.
+`modeling_barbet.py`, and `barbet_plan.zig` renders the release's `chat_template.jinja` the way the
+reference calls it (`renderer-v5/engine.py:225,269`); the pack's `model.safetensors` and
+`tokenizer.json` are the release.
 
 CAM++ speaker encoder: the 3D-Speaker model, the ONNX file distributed with
 FunAudioLLM/CosyVoice2-0.5B, sha256
@@ -69,8 +80,9 @@ edition of 2026-12-06, unchanged: CC BY-ND 3.0 TW, <https://sutian.moe.edu.tw> (
 `taiwanese_ods.zig` reads it; the pack ships it unchanged as `tables/taiwanese/kautian.ods`.
 
 AudioSeal: Meta (`facebookresearch/audioseal` 0.2.1), MIT, Copyright (c) Meta Platforms, Inc. and
-affiliates (`watermark/LICENSE`; `NOTICE.md:16`, code and weights). `watermark.zig` is a
-clean-room port of the published architecture, not a copy of its code; the pack's
+affiliates (`watermark/LICENSE`; `NOTICE.md:16`, code and weights). `watermark.zig` and its
+device-free half `watermark_plan.zig` are a clean-room port of the published architecture, not a copy
+of its code (the padding of its `StreamingConv1d`, `audioseal/libs/moshi/modules/conv.py`); the pack's
 `watermark.safetensors` is `watermark/generator.pth`.
 
 torchaudio 2.11's Kaldi `fbank` (`compliance/kaldi.py`) is the feature recipe `voice.zig` computes;
