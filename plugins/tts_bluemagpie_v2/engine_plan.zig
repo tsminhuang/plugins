@@ -1,0 +1,598 @@
+//! The engine's host-side decisions, MLX-free: everything `renderer-v5/engine.py` settles before a tensor is written.
+//!
+//! The seeded noise (`section 10` of `/tmp/bm/v2/brief-pipeline.md`, `engine.py:725,879,1051`, `engine.py:283`), the
+//! timeline `_layout` builds (`engine.py:980-1005`) and `synth` fills (`:1047-1068`), the raised-cosine end fade
+//! (`engine.py:122-138`), the timing seed's CRC (`engine.py:725`), and the mapping from a request body to the
+//! reference's arguments (`engine.py:1017-1018`, `scripts/synth.py:41-45`).
+//!
+//! One generator type, instantiated per draw site with the reference's own seed, exactly as `engine.py` makes one
+//! `torch.Generator(...).manual_seed(...)` per draw: the flow's `seed + 7919*k` per chunk, the timing flow's
+//! `timing_seed*1000003 + crc32(text) % 1000003`, the voice prior's `seed % 2**31`. PCG64 (XSL RR 128/64) is the
+//! bit stream; the normal is Box-Muller from two 53-bit uniforms, computed in f64 and stored f32 as torch's
+//! `randn` is consumed by the models. `tools/fixtures_engine.py` mirrors this file bit for bit and feeds the draws
+//! to the reference composition, so the live test compares the same numbers the engine makes.
+
+const std = @import("std");
+const request = @import("request.zig");
+const timing_plan = @import("timing_plan.zig");
+
+const Allocator = std.mem.Allocator;
+
+/// `symbol -> row`, the shape both tables have (`gen_v5.controls` and `timing.sequence` take a dict).
+pub const Vocab = std.StringHashMapUnmanaged(u32);
+
+pub const Error = error{ OutOfMemory, BadUnit, UnknownUnit, TokenOutOfRange, EmptyRequest, BadSteps };
+
+// ── the reference's constants (`engine.py:66-111`) ──
+
+pub const TAIL_AFTER: f64 = 0.1;
+pub const TAIL_RAMP: i32 = 4;
+pub const TAIL_PAUSE: i32 = 12;
+pub const END_FADE: f64 = 0.1;
+pub const END_RELEASE: f64 = 0.2;
+pub const PRIOR_GUIDANCE: f32 = 2.0;
+pub const PRIOR_TEMPERATURE: f32 = 0.6;
+pub const PRIOR_STEPS: u32 = 32;
+pub const TIMING_STEPS: u32 = 16;
+pub const TIMING_TEMPERATURE: f32 = 0.8;
+pub const TEMPO_CAL: f64 = timing_plan.TEMPO_CAL;
+pub const sample_rate: u64 = 16000;
+
+/// `TEMPO_CAL * (1 - min(temperature, 1)**2)` when the timing plan is sampled (`engine.py:211`).
+pub fn tempoCal(timing_flow: bool) f64 {
+    const t: f64 = @min(TIMING_TEMPERATURE, 1.0);
+    return if (timing_flow) TEMPO_CAL * (1.0 - t * t) else TEMPO_CAL;
+}
+
+// ── the seeded stream ──
+
+/// PCG64, XSL RR 128/64 — the stream `numpy.random.PCG64` names. `init` seeds it from one 64-bit word the way a
+/// `torch.Generator().manual_seed(seed)` call takes one, through SplitMix64 for the 128-bit state and the stream
+/// increment; the fixture's Python mirror does the same integer arithmetic.
+pub const Rng = struct {
+    state: u128,
+    inc: u128,
+
+    const mult: u128 = 47026247687942121848144207491837523525;
+
+    fn splitMix64(x: u64) u64 {
+        var z: u64 = x +% 0x9E3779B97F4A7C15;
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+        return z ^ (z >> 31);
+    }
+
+    pub fn init(seed: u64) Rng {
+        const lo = splitMix64(seed ^ 0xD1B54A32D192ED03);
+        const hi = splitMix64(seed +% 0x8CB92BA72F3D8DD7);
+        var r = Rng{ .state = (@as(u128, hi) << 64) | lo, .inc = 0 };
+        const ilo = splitMix64(seed +% 0xA0761D6478BD642F);
+        const ihi = splitMix64(seed ^ 0xE7037ED1A0B428DB);
+        r.inc = ((@as(u128, ihi) << 64) | ilo) | 1;
+        _ = r.nextU64(); // the first raw state is the seed's image; the first draw is one step on
+        return r;
+    }
+
+    pub fn nextU64(r: *Rng) u64 {
+        const old = r.state;
+        r.state = old *% mult +% r.inc;
+        const high: u64 = @truncate(old >> 64);
+        const rot: u7 = @truncate(old >> 122);
+        return std.math.rotr(u64, high, rot);
+    }
+
+    /// `next_double`: the top 53 bits over 2**53, in (0, 1).
+    pub fn uniform(r: *Rng) f64 {
+        const u: f64 = @floatFromInt(r.nextU64() >> 11);
+        return (u + 0.5) * 0x1.0p-53;
+    }
+
+    /// One standard normal in f64 (Box-Muller, no cache), as torch's `randn` hands the models a float32.
+    pub fn normalF32(r: *Rng) f32 {
+        const a1 = r.uniform();
+        const a2 = r.uniform();
+        const radius = @sqrt(-2.0 * @log(a1));
+        return @floatCast(radius * @cos(2.0 * std.math.pi * a2));
+    }
+
+    pub fn fill(r: *Rng, out: []f32) void {
+        for (out) |*v| v.* = r.normalF32();
+    }
+};
+
+/// The reference's draw sites (`brief-pipeline.md` §10).
+pub const seed_flow_stride: u64 = 7919;
+pub fn seedFlow(seed: u64, chunk: usize) u64 {
+    return seed +% seed_flow_stride *% @as(u64, @intCast(chunk));
+}
+pub fn seedPrior(seed: u64) u64 {
+    return seed % (1 << 31);
+}
+/// `timing_seed * 1000003 + zlib.crc32(text) % 1000003` (`engine.py:725`); no request knob sets `timing_seed`.
+pub fn seedTiming(text: []const u8) u64 {
+    return @as(u64, crc32(text)) % 1000003;
+}
+
+/// `zlib.crc32` of the UTF-8 bytes: reflected 0xEDB88320, init 0xFFFFFFFF, final complement.
+pub fn crc32(bytes: []const u8) u32 {
+    var c: u32 = 0xFFFFFFFF;
+    for (bytes) |b| {
+        c ^= b;
+        var k: u4 = 0;
+        while (k < 8) : (k += 1) c = if (c & 1 != 0) (c >> 1) ^ 0xEDB88320 else c >> 1;
+    }
+    return ~c;
+}
+
+// ── the timing seed's text map (engine.py:719-730) ──
+
+/// `_prepare`'s plan of one chunk after `lock_tempo`, `spread` and `plan_chunk`: integers on the 100 Hz grid, the
+/// longest `n + 1` pauses around `n` phones.
+pub const Plan = struct {
+    dur: []i64, // n phones
+    pause: []i64, // n + 1: lead, then after each phone
+    stress: []i64, // n
+    ticks: i64,
+    fade: usize, // samples, `end_fade_ticks(...) * 160`
+    a: Allocator,
+
+    pub fn deinit(self: *Plan) void {
+        self.a.free(self.dur);
+        self.a.free(self.pause);
+        self.a.free(self.stress);
+    }
+};
+
+/// The knobs of a request that reach the reference's arguments (`engine.py:1017`, `scripts/synth.py:41-45`).
+pub const Knobs = struct {
+    rate: f64 = 1.0,
+    steps: u32 = 8,
+    cfg: f32 = 2.5,
+    duration: ?f64 = null,
+    fit: Fit = .auto,
+    tail: ?TailSpec = .{ .scale = 1.0, .seconds = 0.2 },
+    end_pause: ?f64 = 0.3,
+
+    pub fn of(body: request.Body) Knobs {
+        return .{
+            .rate = body.rate,
+            .steps = body.steps,
+            .cfg = body.cfg,
+            .duration = if (body.duration) |d| d else null,
+            .fit = switch (body.fit) {
+                .auto => .auto,
+                .fill => .fill,
+                .max => .max,
+            },
+            .tail = if (body.tail) |t| .{ .scale = t.scale, .seconds = t.seconds } else null,
+            .end_pause = if (body.end_pause) |e| e else null,
+        };
+    }
+
+    /// `end_ticks` (`engine.py:308-311`): `round(END_PAUSE * 100)`, or null when the plan is left alone.
+    pub fn endTicks(k: Knobs) ?i64 {
+        const e = k.end_pause orelse return null;
+        return @intFromFloat(timing_plan.roundEven(e * 100.0));
+    }
+};
+
+pub const Fit = enum { auto, fill, max };
+pub const TailSpec = struct { scale: f32, seconds: f64 };
+
+/// `TAIL_GUIDANCE` as `tail_weights` reads it (`engine.py:66-73`).
+pub fn tailRule(spec: ?TailSpec) ?struct { seconds: f64, after_ticks: i32, ramp_ticks: i32, min_pause_ticks: i32 } {
+    const s = spec orelse return null;
+    return .{ .seconds = s.seconds, .after_ticks = @intFromFloat(TAIL_AFTER * 100.0), .ramp_ticks = TAIL_RAMP, .min_pause_ticks = TAIL_PAUSE };
+}
+
+// ── `_layout`'s time windows and `synth`'s timeline ──
+
+/// `_layout`'s segment decision for one window (`engine.py:992-1002`), with no cues: every chunk shares the one
+/// segment whose window is `duration` (or none). With no window every total is null and the chunks play at their
+/// natural length.
+pub const Totals = struct {
+    values: []?i64,
+    a: Allocator,
+    pub fn deinit(self: *Totals) void {
+        self.a.free(self.values);
+    }
+};
+
+pub fn totals(a: Allocator, naturals: []const i64, window_seconds: ?f64, fill_window: bool, fit: Fit) Error!Totals {
+    const values = try a.alloc(?i64, naturals.len);
+    errdefer a.free(values);
+    @memset(values, null);
+    const seconds = window_seconds orelse return .{ .values = values, .a = a };
+    if (naturals.len == 0) return .{ .values = values, .a = a };
+    const w: i64 = @intFromFloat(timing_plan.roundEven(seconds * 100.0));
+    const mode: Fit = if (fill_window and fit == .auto) .fill else fit;
+    var nat_sum: i64 = 0;
+    for (naturals) |n| nat_sum += n;
+    const nat: f64 = @floatFromInt(nat_sum);
+    const wf: f64 = @floatFromInt(w);
+    const take = nat_sum > w or mode == .fill or (mode == .auto and nat >= 0.8 * wf);
+    if (!take) return .{ .values = values, .a = a };
+    var left = w - @mod(w, 2);
+    for (naturals, 0..) |n, k| {
+        const total: i64 = if (k + 1 == naturals.len) left else blk: {
+            const share = timing_plan.roundEven(wf * @as(f64, @floatFromInt(n)) / nat / 2.0);
+            break :blk @as(i64, @intFromFloat(share)) * 2;
+        };
+        values[k] = total;
+        left -= total;
+    }
+    return .{ .values = values, .a = a };
+}
+
+/// `synth`'s chunk placement (`engine.py:1054-1059`) onto one flat buffer: a chunk that starts a segment at a known
+/// time moves the cursor there (never back), then the samples overwrite from the cursor and extend it.
+pub fn place(a: Allocator, out: *std.ArrayList(f32), cursor_in: usize, y: []const f32, start: ?f64) Error!usize {
+    var cursor = cursor_in;
+    if (start) |s| {
+        const at_f = timing_plan.roundEven(s * 16000.0);
+        if (at_f > @as(f64, @floatFromInt(cursor))) cursor = @intFromFloat(at_f);
+    }
+    if (cursor > out.items.len) {
+        const zeros = cursor - out.items.len;
+        try out.appendNTimes(a, 0, zeros);
+    }
+    const end = cursor + y.len;
+    if (end > out.items.len) {
+        try out.resize(a, end);
+    }
+    @memcpy(out.items[cursor..end], y);
+    return end;
+}
+
+/// `synth`'s duration pad and trim (`engine.py:1063-1065`): pad with silence to `duration`, and keep the whole
+/// speech when it overflows. `cursor` is the placed length.
+pub fn finish(a: Allocator, out: *std.ArrayList(f32), cursor: usize, duration_seconds: ?f64) Error!void {
+    _ = cursor;
+    const seconds = duration_seconds orelse return;
+    const want: usize = @intFromFloat(timing_plan.roundEven(seconds * 16000.0));
+    if (out.items.len < want) try out.appendNTimes(a, 0, want - out.items.len);
+}
+
+/// `end_fade_ticks` (`engine.py:122-127`) in samples: 0 when END_PAUSE is off, the chunk fills a window, or the
+/// text set the final pause; otherwise `min(10 ticks, last pause - 20 ticks)` of a raised-cosine release.
+pub fn endFadeSamples(last_pause: i64, end_ticks: ?i64, total: ?i64, own_pause: bool) usize {
+    const end = end_ticks orelse return 0;
+    if (total != null or own_pause) return 0;
+    const fade = @min(timing_plan.roundEven(END_FADE * 100.0), @max(0.0, @as(f64, @floatFromInt(last_pause)) - timing_plan.roundEven(END_RELEASE * 100.0)));
+    _ = end;
+    return @as(usize, @intFromFloat(fade)) * 160;
+}
+
+/// `fade_end(y, 0, len, n)` (`engine.py:130-138`): the last `n` samples ramped by `0.5 + 0.5 cos(pi (k+1) / n)`.
+pub fn fadeEnd(y: []f32, n: usize) void {
+    if (n == 0 or y.len == 0) return;
+    // `a = max(start, end - n)` with `start = 0` and `end = y.len`; `k = i - (end - n)` keeps the reference's
+    // phase even when `n` is longer than the buffer (`engine.py:130-138`).
+    const off: isize = @as(isize, @intCast(y.len)) - @as(isize, @intCast(n));
+    const from: usize = @intCast(@max(0, off));
+    const fn_: f64 = @floatFromInt(n);
+    for (y[from..], from..) |*v, i| {
+        const k: f64 = @floatFromInt(@as(isize, @intCast(i)) - off);
+        v.* *= @floatCast(0.5 + 0.5 * @cos(std.math.pi * (k + 1.0) / fn_));
+    }
+}
+
+// ── the punctuation that opens a comma pause (control.py:152-155, `engine.py:752`) ──
+
+const punct = [_]u21{ '，', '、', ',', '：', ':', '；', ';', '。', '！', '？', '!', '?' };
+
+fn isPunct(cp: u21) bool {
+    for (punct) |p| if (cp == p) return true;
+    return false;
+}
+
+/// `bool(PUNCT.search(text[char_of[k][1]:char_of[k+1][0]]))`: a comma-like mark between two units' characters.
+pub fn punctBetween(text: []const u8, a: usize, b: usize) bool {
+    if (b <= a or b > text.len) return false;
+    var view = std.unicode.Utf8View.init(text[a..b]) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| if (isPunct(cp)) return true;
+    return false;
+}
+
+// ── the contract with the front end and the token stage (`engine.py:663-801`) ──
+
+/// One phone of a chunk's timing sequence: what `_prepare`'s front-end loop reads per phone (`engine.py:702-716`).
+/// The renderer and the timing model have separate symbol tables (`engine.py:718`); the token index is the row of
+/// the chunk's prompt states the phone binds to (`engine.py:715`), and the character span is the `char_of` pair the
+/// markup's spans and pauses are resolved against (`engine.py:713-715,745-749`).
+pub const Unit = struct {
+    /// The renderer's row symbol, after the sandhi fallback (`engine.py:718`, `phones[k]`).
+    symbol: []const u8,
+    /// The timing model's row symbol (`engine.py:718`, `tphones[k]`).
+    timing: []const u8,
+    /// Index into `Chunk.prompt_ids` of the token the phone binds to (`engine.py:715`: `w['token'] + shift_tok`).
+    token: u32,
+    /// The front end's word-end flag; the timing model's `final` input (`timing.py:38`). It must equal
+    /// `token != next.token`, which `sequence` derives instead (`timing.py:36-38`).
+    word_end: bool,
+    /// The characters of the chunk text this phone belongs to (`engine.py:715`: `(chars[s], chars[s] + 1)` when the
+    /// syllables line up with the characters, else the whole word's `(a, b)`).
+    char_a: u32,
+    char_b: u32,
+};
+
+/// A markup span of one chunk in chunk coordinates (`engine.py:957-959`): character offsets into `Chunk.text`, and
+/// the attributes `plan_chunk` reads. The engine resolves the offsets to phone indices against the units' character
+/// spans, exactly as `_prepare` does (`engine.py:745-748`).
+pub const Span = struct {
+    a: u32,
+    b: u32,
+    /// Exact seconds for the span (`plan_chunk`'s `s['dur']`, `control.py:200`).
+    dur: ?f32 = null,
+    /// Relative rate on the span's phones and inner pauses (`control.py:183-186`).
+    rate: ?f32 = null,
+    /// 0, 1 or 2: the emphasis label (`control.py:27,180-182`).
+    emph: u8 = 0,
+};
+
+/// A markup pause in chunk coordinates (`control.py:70`, `engine.py:749`): a character position and its seconds.
+pub const Pause = struct { pos: u32, seconds: f64 };
+
+/// One chunk of a request: the prompt the token stage built, the unit stream the front end built, the markup that
+/// belongs to it, and where it starts on the timeline (`_layout`, `engine.py:947-1006`).
+pub const Chunk = struct {
+    /// The chunk's text, the source span `P.text[a:b]` (`engine.py:960`); the timing flow's seed reads it (`:725`).
+    text: []const u8,
+    /// The chat prompt's token ids, `render_ids` of `engine.py:687-695`.
+    prompt_ids: []const u32 = &.{},
+    /// The frozen text model's states `[prompt_ids.len, 1536]` f32, row-major, when the host already has them.
+    /// Empty: the engine runs Barbet on `prompt_ids` (`engine.py:698`).
+    states: []const f32 = &.{},
+    /// The number of prompt tokens before the user text: 0 without a description (`engine.py:695-699`).
+    shift: u32,
+    /// The token the leading silence binds to: the role prefix's last token (`engine.py:771`, `frontend.py:161`).
+    prefix_token: u32,
+    /// The phones of the chunk, in order.
+    units: []const Unit = &.{},
+    /// The markup's spans and pauses inside this chunk (`engine.py:744-751`).
+    spans: []const Span = &.{},
+    pauses: []const Pause = &.{},
+    /// `ctl['lead']`: a 3-tick pause for a chunk that starts at a cue (`engine.py:750-751,1005`); null otherwise.
+    lead: ?u32 = null,
+    /// The segment start in seconds when the chunk opens a segment (`engine.py:1054-1057`); null = append.
+    start: ?f64 = null,
+    /// Whether the chunk starts a segment (`engine.py:1004`); with one segment only chunk 0 does.
+    first: bool = true,
+};
+
+/// Refuse a request the models cannot be run on, by name (`CLAUDE.md` rule 6), before any device work.
+pub fn validate(chunks: []const Chunk, steps: u32, renderer: *const Vocab, timing_vocab: *const Vocab) Error!void {
+    if (chunks.len == 0) return error.EmptyRequest;
+    if (steps == 0) return error.BadSteps;
+    for (chunks) |c| {
+        if (c.prompt_ids.len == 0) return error.EmptyRequest;
+        if (c.states.len != 0 and c.states.len != c.prompt_ids.len * 1536) return error.BadUnit;
+        if (c.prefix_token >= c.prompt_ids.len) return error.TokenOutOfRange;
+        for (c.units) |u| {
+            if (u.token >= c.prompt_ids.len) return error.TokenOutOfRange;
+            if (u.char_a > u.char_b or u.char_b > c.text.len) return error.BadUnit;
+            if (renderer.get(u.symbol) == null) return error.UnknownUnit;
+            if (timing_vocab.get(u.timing) == null) return error.UnknownUnit;
+        }
+        for (c.spans) |sp| {
+            if (sp.a >= sp.b or sp.b > c.text.len or sp.emph > 2) return error.BadUnit;
+        }
+        for (c.pauses) |q| {
+            if (q.pos > c.text.len) return error.BadUnit;
+        }
+    }
+}
+
+// ── tests ──
+
+const testing = std.testing;
+const ops_fixture = @import("fixture.zig");
+
+/// The fixture, read with the standard library: this file must not import `ops.zig` (its live tests reach MLX).
+fn fixturePath() ?[:0]const u8 {
+    return ops_fixture.fixturePath("ENGINE");
+}
+
+fn field(v: std.json.Value, key: []const u8) !std.json.Value {
+    if (v != .object) return error.BadFixture;
+    return v.object.get(key) orelse error.BadFixture;
+}
+
+fn items(v: std.json.Value, key: []const u8) ![]std.json.Value {
+    return switch (try field(v, key)) {
+        .array => |a| a.items,
+        else => error.BadFixture,
+    };
+}
+
+fn numberOf(v: std.json.Value, key: []const u8) !f64 {
+    return switch (try field(v, key)) {
+        .integer => |i| @floatFromInt(i),
+        .float => |x| x,
+        else => error.BadFixture,
+    };
+}
+
+fn textOf(v: std.json.Value, key: []const u8) ![]const u8 {
+    return switch (try field(v, key)) {
+        .string => |s| s,
+        else => error.BadFixture,
+    };
+}
+
+fn intsOf(a: Allocator, v: std.json.Value, key: []const u8) ![]i64 {
+    const xs = try items(v, key);
+    const out = try a.alloc(i64, xs.len);
+    for (xs, out) |x, *o| o.* = switch (x) {
+        .integer => |i| i,
+        .float => |f| @intFromFloat(f),
+        else => return error.BadFixture,
+    };
+    return out;
+}
+
+fn floats(a: Allocator, v: std.json.Value) ![]const f32 {
+    const t = try ops_fixture.flatten(a, v);
+    return t.data;
+}
+
+test "tts_bluemagpie_v2 engine_plan: the seeded stream is the fixture's draws" {
+    const path = fixturePath() orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fx = try ops_fixture.Fixture.open(a, path);
+    defer fx.deinit();
+    const rng = try field(fx.root, "rng");
+    var worst: f32 = 0;
+    for (try items(rng, "cases")) |case| {
+        const seed: u64 = @intFromFloat(try numberOf(case, "seed"));
+        const count: usize = @intFromFloat(try numberOf(case, "count"));
+        const want = try floats(a, try field(case, "normal"));
+        var r = Rng.init(seed);
+        const got = try a.alloc(f32, count);
+        r.fill(got);
+        try testing.expectEqual(want.len, got.len);
+        const d = ops_fixture.maxAbs(got, want);
+        std.debug.print("[engine_plan] rng seed {d} {d}: max|d| {e:.3} (peak {d:.3})\n", .{ seed, count, d, ops_fixture.peak(want) });
+        try testing.expect(d <= 2e-6); // one f32 ulp of a unit-variance normal, for a 1-ulp f64 difference in cos/log
+        worst = @max(worst, d);
+    }
+    try testing.expect(worst >= 0);
+    try testing.expectEqual(@as(u32, 0xCBF43926), crc32("123456789"));
+    try testing.expectEqual(@as(u64, 0), seedTiming("") % 1);
+}
+
+test "tts_bluemagpie_v2 engine_plan: the timeline, the fades and the knobs are the fixture's" {
+    const path = fixturePath() orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fx = try ops_fixture.Fixture.open(a, path);
+    defer fx.deinit();
+    const assembly = try field(fx.root, "assemble");
+    for (try items(assembly, "cases")) |case| {
+        var out: std.ArrayList(f32) = .empty;
+        defer out.deinit(a);
+        var cursor: usize = 0;
+        for (try items(case, "chunks")) |c| {
+            const y = try floats(a, try field(c, "wav"));
+            const start: ?f64 = switch (try field(c, "start")) {
+                .null => null,
+                .float => |x| x,
+                .integer => |i| @floatFromInt(i),
+                else => return error.BadFixture,
+            };
+            cursor = try place(a, &out, cursor, y, start);
+        }
+        const duration: ?f64 = switch (try field(case, "duration")) {
+            .null => null,
+            .float => |x| x,
+            else => return error.BadFixture,
+        };
+        try finish(a, &out, cursor, duration);
+        const want = try floats(a, try field(case, "out"));
+        try testing.expectEqual(want.len, out.items.len);
+        const d = ops_fixture.maxAbs(out.items, want);
+        std.debug.print("[engine_plan] assemble {s} {d}: max|d| {e:.3} (peak {d:.3})\n", .{ try textOf(case, "name"), out.items.len, d, ops_fixture.peak(want) });
+        try testing.expect(d <= 1e-7);
+    }
+    const fades = try field(fx.root, "fade");
+    for (try items(fades, "cases")) |case| {
+        const n: usize = @intFromFloat(try numberOf(case, "samples"));
+        const y = try a.dupe(f32, try floats(a, try field(case, "wav")));
+        fadeEnd(y, n);
+        const want = try floats(a, try field(case, "out"));
+        try testing.expectEqual(want.len, y.len);
+        try testing.expect(ops_fixture.maxAbs(y, want) <= 1e-6);
+    }
+    // The totals decision of `_layout` (`engine.py:992-1002`) and the end fade (`:122-127`).
+    const knobs = try field(fx.root, "knobs");
+    for (try items(knobs, "cases")) |case| {
+        const naturals = try intsOf(a, case, "natural");
+        const window: ?f64 = switch (try field(case, "window")) {
+            .null => null,
+            .float => |x| x,
+            .integer => |i| @floatFromInt(i),
+            else => return error.BadFixture,
+        };
+        const fill = (try field(case, "fill")) == .bool and (try field(case, "fill")).bool;
+        const fit: Fit = std.meta.stringToEnum(Fit, try textOf(case, "fit")) orelse return error.BadFixture;
+        var t = try totals(a, naturals, window, fill, fit);
+        defer t.deinit();
+        const want = try items(case, "totals");
+        try testing.expectEqual(want.len, t.values.len);
+        for (want, t.values) |w, got| {
+            const want_v: ?i64 = switch (w) {
+                .null => null,
+                .integer => |i| i,
+                else => return error.BadFixture,
+            };
+            try testing.expectEqual(want_v, got);
+        }
+        const fade_s = try numberOf(case, "fade_samples");
+        const last_pause = try numberOf(case, "last_pause");
+        const end_ticks: ?i64 = if (case.object.get("end_ticks")) |e| switch (e) {
+            .null => null,
+            .integer => |i| i,
+            else => null,
+        } else null;
+        const total: ?i64 = if (case.object.get("total")) |x| switch (x) {
+            .null => null,
+            .integer => |i| i,
+            else => null,
+        } else null;
+        try testing.expectEqual(@as(usize, @intFromFloat(fade_s)), endFadeSamples(@intFromFloat(last_pause), end_ticks, total, false));
+    }
+    // `Knobs.of`: the body's knobs land on the reference's arguments.
+    const bodies = try field(fx.root, "bodies");
+    for (try items(bodies, "cases")) |case| {
+        const scratch = try a.alloc(u8, 256 << 10);
+        const parsed = request.parse(scratch, try textOf(case, "json"), .{});
+        try testing.expectEqual(request.Case.ok, parsed.case);
+        const k = Knobs.of(parsed.body);
+        try testing.expectApproxEqAbs(@as(@TypeOf(k.rate), @floatCast(try numberOf(case, "rate"))), k.rate, 1e-6);
+        try testing.expectEqual(@as(u32, @intFromFloat(try numberOf(case, "steps"))), k.steps);
+        try testing.expectApproxEqAbs(@as(@TypeOf(k.cfg), @floatCast(try numberOf(case, "cfg"))), k.cfg, 1e-6);
+        const duration_json: f64 = switch (try field(case, "duration")) {
+            .null => -1.0,
+            .integer, .float => try numberOf(case, "duration"),
+            else => return error.BadFixture,
+        };
+        try testing.expectEqual(duration_json, if (k.duration) |d| d else -1.0);
+        if (k.tail) |t| {
+            try testing.expectEqual(@as(f32, @floatCast(try numberOf(case, "tail_scale"))), t.scale);
+            try testing.expectApproxEqAbs(@as(f32, @floatCast(try numberOf(case, "tail_seconds"))), t.seconds, 1e-6);
+        }
+        try testing.expectEqual(@as(i64, @intFromFloat(try numberOf(case, "end_ticks"))), k.endTicks().?);
+    }
+}
+
+test "tts_bluemagpie_v2 engine_plan: a bad unit stream is refused by name" {
+    var renderer: Vocab = .empty;
+    defer renderer.deinit(testing.allocator);
+    try renderer.put(testing.allocator, "zh_001", 0);
+    var timing_vocab: Vocab = .empty;
+    defer timing_vocab.deinit(testing.allocator);
+    try timing_vocab.put(testing.allocator, "zh_001", 0);
+    const ids = [_]u32{ 1, 2 };
+    const good = Unit{ .symbol = "zh_001", .timing = "zh_001", .token = 1, .word_end = true, .char_a = 0, .char_b = 1 };
+    var chunks = [_]Chunk{.{ .text = "好", .prompt_ids = &ids, .shift = 0, .prefix_token = 1, .units = &.{good} }};
+    try validate(&chunks, 8, &renderer, &timing_vocab);
+    const tok = [_]Unit{.{ .symbol = "zh_001", .timing = "zh_001", .token = 9, .word_end = true, .char_a = 0, .char_b = 1 }};
+    chunks[0].units = &tok;
+    try testing.expectError(error.TokenOutOfRange, validate(&chunks, 8, &renderer, &timing_vocab));
+    const bad = [_]Unit{.{ .symbol = "nope", .timing = "zh_001", .token = 1, .word_end = true, .char_a = 0, .char_b = 1 }};
+    chunks[0].units = &bad;
+    try testing.expectError(error.UnknownUnit, validate(&chunks, 8, &renderer, &timing_vocab));
+    const bad_timing = [_]Unit{.{ .symbol = "zh_001", .timing = "nope", .token = 1, .word_end = true, .char_a = 0, .char_b = 1 }};
+    chunks[0].units = &bad_timing;
+    try testing.expectError(error.UnknownUnit, validate(&chunks, 8, &renderer, &timing_vocab));
+    chunks[0].units = &.{good};
+    try testing.expectError(error.BadSteps, validate(&chunks, 0, &renderer, &timing_vocab));
+    try testing.expectError(error.EmptyRequest, validate(&.{}, 8, &renderer, &timing_vocab));
+    const wide = [_]Unit{.{ .symbol = "zh_001", .timing = "zh_001", .token = 1, .word_end = true, .char_a = 0, .char_b = 9 }};
+    chunks[0].units = &wide;
+    try testing.expectError(error.BadUnit, validate(&chunks, 8, &renderer, &timing_vocab));
+}
