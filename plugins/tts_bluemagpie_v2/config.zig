@@ -619,7 +619,6 @@ const Hints = struct {
     max_chars: u64 = 60,
     chunks: u64 = 1,
     duration: ?f64 = null,
-    steps: u64 = 64, // `request.Limits.steps`, for a body that does not parse (caps.zig is not readable here)
     score_width: u32 = 1024,
     flow_width: u32 = 1024,
 };
@@ -633,7 +632,6 @@ fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
     const parsed = request.parse(&buf, body, .{});
     if (parsed.case == .ok) {
         h.duration = parsed.body.duration;
-        h.steps = parsed.body.steps;
         h.text_cp = std.unicode.utf8CountCodepoints(parsed.body.text) catch 0;
         h.max_chars = parsed.body.max_chars;
         if (parsed.body.description) |d| h.desc_cp = std.unicode.utf8CountCodepoints(d) catch 0;
@@ -691,23 +689,25 @@ fn requestBill(h: Hints) u64 {
     const latent = 6 * max_t * 32 * 4;
     const flow_constants = 2 * max_t * W * 4;
     const decode = 2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4;
-    // The request's working set above the loaded model, measured on the real pack (`measure-request`, ReleaseFast,
-    // Apple M1 Max 64 GiB, macOS 26.6.1, 2026-12-14) on the default body (steps 8, cfg 2.5, rate 1, no voice), one
-    // chunk, cache cleared and peak reset before each run: 1,352,491,816 B at 12,800 samples (0.80 s),
-    // 1,874,708,708 at 17,600 (1.10), 2,757,218,816 at 26,240 (1.64), 5,160,530,088 at 49,280 (3.08),
-    // 9,719,163,024 at 94,080 (5.88), 18,024,050,446 at 174,720 (10.92), 24,229,114,214 at 234,880 (14.68); linear in
-    // the chunk's audio and independent of its unit count (17 and 64 units at 3.08 s both 5.16 GB), 1.65..1.70 GB per
-    // second. The shares scale with the body's own `steps`: 17 units at 0.80 s took 1,353,299,448 B at 8 steps and
-    // 4,906,739,832 at 30, 0.164..0.211 GB per step per second. 14,000 B per step per sample (13,125 measured, 7%
-    // headroom) covers the caps' 64 steps as well as the default 8. The stage holding it is the flow sampler's
-    // `latent` to about 9 s and the decoder's `decoded` past that. It is the longest chunk's own audio, and no cap
-    // bounds that below the request's own time line: a protected span wraps the whole text into one chunk
-    // (`control.zig:740-756`).
-    const body_ws = 14_000 * h.steps * ticks * 160;
-    // What grows with the whole request after the watermark's scope fix: on `measure-render`, 61.6 s in 20 chunks
-    // peaked at 2,341 MB (9,407 MB before the fix), 0.038 GB per audio second; 2,500 B per sample (0.04 GB/s) keeps
-    // headroom. A 300 s request reserves 12 GB here beside its longest chunk.
-    const watermark = 2_500 * samples;
+    // The request's working set above the loaded model, measured through the host's own path (`measure-step`:
+    // `table.load` then `table.step`, ReleaseFast, the real pack, Apple M1 Max 64 GiB, macOS 26.6.1, 2026-12-14;
+    // MLX peak minus the active memory after load): 2,569,547,216 B at 1.10 s (你好, anchor), 2,508,903,077 at 0.98
+    // (你好, prior), 4,321,914,984 at 8.30 (40 code points, one chunk), 4,409,853,128 at 12.38 (台×100, anchor),
+    // 4,409,706,642 at 14.98 (台×100, prior), 5,575,775,183 at 87.08 (420 code points, seven chunks). It is a fixed
+    // part every request pays and a part per audio second that saturates: 0.243 GB/s from 1 s to 8 s, 0.025 GB/s over
+    // the 87 s request, so the two below are an upper bound of both.
+    const fixed = 2_600_000_000;
+    // The longest chunk's own audio, before rendering: `max_chars` code points at the time line's 40 ticks each. The
+    // per-second figure is `measure-request`'s one-chunk curve (0.800 s 0.220 GB .. 14.680 s 3.547 GB, 0.242 GB/s,
+    // flat in the step count in that tool: 2/8/30 steps at 3.08 s were 820.12/820.12/820.13 MB); 16,000 B per sample
+    // is 1.76 GB/s, and the margin over the measurement is that 40 ticks per code point is 2x what the front end
+    // produced for the texts above (8.30 s in 40 code points, 20.8 ticks each).
+    const chunk_ticks: u64 = @min(ticks, 40 * h.max_chars + 40);
+    const chunk_ws = 16_000 * chunk_ticks * 160;
+    // What grows with the whole request: the watermark after its scope fix, 2,341 MB at 87 s in the run above while
+    // the longest chunk held the rest, and 61.6 s in 20 chunks on `measure-render`; 2,000 B per sample (0.032 GB/s)
+    // is that slope.
+    const watermark = 2_000 * samples;
     const assembly = (samples + max_t * 320) * 4;
     // The front end keeps the prompt ids, the units and the markup per chunk: four bytes each, twice over for the
     // growing lists. The chunks' own tokens sum to the text's; the description's tokens repeat in every chunk.
@@ -716,7 +716,7 @@ fn requestBill(h: Hints) u64 {
     // the whole text's tokens), four guard rows per integer run (at most one run per code point), and the encoded
     // ids and offsets of that prompt.
     const number_pass = l_text * 1536 * 4 + 4 * text * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
-    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + body_ws +
+    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + fixed + chunk_ws +
         assembly + watermark + frontend + number_pass;
 }
 
@@ -975,16 +975,18 @@ test "tts_bluemagpie_v2 config: the worst request the caps allow is billed to th
     const max_t: u64 = 30000 / 2 + 2;
     const samples: u64 = 300 * 16000;
     const chunks: u64 = 2 * cp + 1;
-    // The decoder works on the longest chunk, which no cap bounds below the request's own time line.
+    // The fixed part, then the longest chunk the caps give at `max_chars: 1`.
+    const chunk_ticks: u64 = 40 * 1 + 40;
     const expected = max_l * 1536 * 4 +
         2 * max_u * 1536 * 4 +
         4 * max_t * 768 * 4 +
         6 * max_t * 32 * 4 +
         2 * max_t * 1024 * 4 +
         2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4 +
-        14_000 * 8 * 30000 * 160 +
+        2_600_000_000 +
+        16_000 * chunk_ticks * 160 +
         (samples + max_t * 320) * 4 +
-        2_500 * samples +
+        2_000 * samples +
         (chunks * l_desc + l_text + max_u) * 4 * 2 +
         l_text * 1536 * 4 + 4 * cp * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
     try testing.expectEqual(expected, bill);
@@ -992,6 +994,31 @@ test "tts_bluemagpie_v2 config: the worst request the caps allow is billed to th
     // prompt) and the description's tokens in each of the 2001 chunks.
     try testing.expect(bill >= l_text * 1536 * 4 and bill >= chunks * l_desc * 4);
 }
+test "tts_bluemagpie_v2 config: a 420-code-point request fits the machine and the sampler's steps do not bill" {
+    // The measured trap: `body_ws` was 14,000 B x steps x sample, so 30 steps at a 420-code-point text billed 309 GB
+    // against this machine's 62,259 MiB grant and was refused although `measure-step` rendered it at 5.58 GB. The
+    // sampler's per-step evaluation made the working set flat in `steps` (2/8/30 steps at 3.08 s: 820.12/820.12/
+    // 820.13 MB on `measure-request`), so the bill must not read the body's steps at all.
+    const text = try repeatAlloc(testing.allocator, "台", 420);
+    defer testing.allocator.free(text);
+    const at = struct {
+        fn bill(t: []const u8, steps: u32) !u64 {
+            const body = try std.fmt.allocPrint(testing.allocator, "{{\"text\":\"{s}\",\"steps\":{d}}}", .{ t, steps });
+            defer testing.allocator.free(body);
+            const files = [_]kit.sdk.fixture.File{.{ .name = "config.json", .bytes = minimal }};
+            var mem: kit.sdk.fixture.MemDir = undefined;
+            const dir = memPack(&files, &mem);
+            var machine: abi.Machine = .{};
+            return billRequest(&dir, &machine, abi.Str.of(body));
+        }
+    }.bill;
+    const many = try at(text, 30);
+    const eight = try at(text, 8);
+    try testing.expect(many < 62_259 << 20);
+    // Under 1%: the per-chunk and per-sample terms carry no step count, so the difference is the caps' rounding only.
+    try testing.expect(many <= eight + eight / 100);
+}
+
 test "tts_bluemagpie_v2 config: the grant is the working set, else the host RAM, and never invented" {
     try testing.expectEqual(@as(u64, 48 << 30), grant(&.{ .gpu_working_set = 48 << 30, .ram_total = 64 << 30 }));
     try testing.expectEqual(@as(u64, 64 << 30), grant(&.{ .ram_total = 64 << 30 }));
