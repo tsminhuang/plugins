@@ -13,9 +13,9 @@ ones not comparable.
 
 The CS front end (`renderer-v6/frontend_cs.py`) is started the way `engine.py:285-306` starts it, in-process
 (`CSFrontend(spell_unknown=True)`, the serve path's setting), on a run directory built beside the output: the code is
-a copy of the checkout, the assets are links into `--bundle`, `scripts/install_assets.py` links them where the code
-reads them, and `tables/{mfa_asset_pins,pronunciation_memo,pron_stats}` come from the scratch Mandarin bundle whose
-front-end answers `mandarin.zig` replays (`/tmp/bm/v2/fe-bundle-mandarin`), so the two fixtures share one reference.
+a copy of the checkout, the assets are links into `--bundle`, and `scripts/install_assets.py` links them where the
+code reads them. Every table, including the Mandarin pronounce/pron-stats tables, comes from `--bundle`: the corpus
+is the corpus of that bundle and of nothing else.
 
 The vocabulary is the engine's own expression (`engine.py:206`): `vocabulary_v6` over the bundle's
 `base/model_config.json`, with the stressed English rows and 200 unit rows its `renderer_config.json` asks for.
@@ -50,7 +50,6 @@ import sys
 from pathlib import Path
 
 SEED = 20261213
-SCRATCH_MANDARIN = Path("/tmp/bm/v2/fe-bundle-mandarin")
 
 
 # ── the run directory ──
@@ -71,17 +70,13 @@ def run_dir(out: Path, repo: Path, bundle: Path, barbet: Path) -> Path:
         for src in (bundle / sub).iterdir():
             if src.is_file() or src.is_dir():
                 link = b / sub / src.name
-                if not link.exists():
-                    link.symlink_to(src)
+                # A re-run replaces every link, so an older link to another bundle never survives.
+                link.unlink(missing_ok=True)
+                link.symlink_to(src)
     for name in ("g2p_en.pt", "number_reading_head.pt", "codec128_normalization.pt"):
         if (bundle / name).exists():
             (b / name).unlink(missing_ok=True)
             (b / name).symlink_to(bundle / name)
-    for name in ("mfa_asset_pins.json", "pronunciation_memo.json", "pron_stats.json"):
-        (b / "tables" / name).unlink(missing_ok=True)
-        (b / "tables" / name).symlink_to(SCRATCH_MANDARIN / "tables" / name)
-    (b / "third_party" / "mfa_mandarin").unlink(missing_ok=True)
-    (b / "third_party" / "mfa_mandarin").symlink_to(SCRATCH_MANDARIN / "third_party" / "mfa_mandarin")
     (run / "assets").mkdir(exist_ok=True)
     (run / "assets" / "BlueMagpie-TTS-v2").unlink(missing_ok=True)
     (run / "assets" / "BlueMagpie-TTS-v2").symlink_to(b)
@@ -348,6 +343,7 @@ def layout_cases(ref, run: Path, mods) -> list:
             a, b = c["a"], c["b"]
             base = len(P.text[:a].encode())
             ctl = c["ctl"]
+            # `_layout` keeps every span; the reference's filter on duration/rate/emphasis is `_prepare`'s.
             spans = [dict(a=len(P.text[:max(s["a"], a)].encode()) - base,
                           b=len(P.text[:min(s["b"], b)].encode()) - base) for s in ctl["spans"]]
             pauses = [[len(P.text[:max(0, p)].encode()) - base, sec] for p, sec in ctl["pauses"]]
@@ -435,10 +431,12 @@ def prepare_cases(ref, run: Path, mods, sil) -> list:
             a = c["a"]
             base = len(P.text[:a].encode())
             spans = [dict(a=len(P.text[:max(s["a"], a)].encode()) - base,
-                          b=len(P.text[:min(s["b"], a + len(c["text"]))].encode()) - base) for s in c["ctl"]["spans"]]
+                          b=len(P.text[:min(s["b"], a + len(c["text"]))].encode()) - base)
+                     for s in c["ctl"]["spans"] if s.get("dur") or s.get("rate") or s.get("emph")]
             pauses = [[len(P.text[:max(0, p)].encode()) - base, sec] for p, sec in c["ctl"]["pauses"]]
             tok = [int(t) for t in cap["token"]]
-            char_of = [(len(P.text[:x].encode()) - base, len(P.text[:y].encode()) - base) for x, y in cap["char_of"]]
+            # `_prepare` ran on this chunk's own text, so its character positions are already chunk-relative.
+            char_of = [(len(c["text"][:x].encode()), len(c["text"][:y].encode())) for x, y in cap["char_of"]]
             units = []
             phone_units = [u for u in info["units"] if u[0] != sil]
             for k, (sym, _dur, _stress, _ch) in enumerate(phone_units):
@@ -466,7 +464,8 @@ def b64(text):
 def write_tsv(path: Path, prepare: list) -> None:
     """One line per chunk, tab separated, so the live test reads plain slices instead of the JSON tree:
     case, case_chunks, text, description, max_chars, prompt_ids, shift, prefix_token, spans, pauses, lead, first,
-    start, units.  `units` is `symbol US timing US token US word_end US char_a US char_b` joined by `;`; a missing
+    start, units, request.  `request` is the case's text as it was asked (markup included), so a case whose
+    reference spans or pauses come from markup is replayed with that markup.  `units` is `symbol US timing US token US word_end US char_a US char_b` joined by `;`; a missing
     optional is empty."""
     lines = []
     for i, case in enumerate(prepare):
@@ -480,7 +479,7 @@ def write_tsv(path: Path, prepare: list) -> None:
             lines.append("\t".join([str(i), str(len(case["chunks"])), b64(chunk["text"]), b64(case["description"]),
                                      str(case["max_chars"]), ",".join(str(t) for t in chunk["prompt_ids"]),
                                      str(chunk["shift"]), str(chunk["prefix_token"]), spans, pauses, lead,
-                                     "1" if chunk["first"] else "0", start, units]))
+                                     "1" if chunk["first"] else "0", start, units, b64(case["text"])]))
     path.write_text("\n".join(lines) + "\n")
 
 
