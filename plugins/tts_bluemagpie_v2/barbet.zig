@@ -20,7 +20,6 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const ops = @import("ops.zig");
-const plan = @import("barbet_plan.zig");
 
 pub const Error = ops.Error || error{
     /// A layout this file does not serve (never a fallback).
@@ -374,37 +373,6 @@ fn rotated(g: *ops.Graph, x: ops.Array, rope: Rope) Error!ops.Array {
     return g.add(try g.mul(x, c), try g.mul(try g.take(x, rope.perm, 3), s));
 }
 
-// ── the prompt ──
-
-/// `chat_template.jinja` over one user turn plus an optional system turn (`barbet_plan.zig`): the bytes
-/// `renderer-v5/engine.py:225,269` hands the tokenizer.
-pub const renderPrompt = plan.renderPrompt;
-
-/// The pack's `tokenizer.json` through the kit's reader (`/tmp/bm/conventions.md` §2).
-pub const Tokenizer = struct {
-    tok: kit.tokenizer.Tokenizer,
-
-    pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8) !Tokenizer {
-        return .{ .tok = try kit.tokenizer.loadTokenizer(io, a, dir) };
-    }
-
-    pub fn deinit(self: *Tokenizer) void {
-        self.tok.deinit();
-    }
-
-    /// The ids of `text`, no special token added — engine.py:269 encodes with `add_special_tokens=False`.
-    pub fn encode(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8) ![]u32 {
-        return self.tok.encode(a, text);
-    }
-
-    /// `renderPrompt` then `encode`: the prompt ids one Barbet forward takes. The caller owns the slice.
-    pub fn promptIds(self: *const Tokenizer, a: std.mem.Allocator, description: ?[]const u8, text: []const u8) ![]u32 {
-        const prompt = try renderPrompt(a, description, text);
-        defer a.free(prompt);
-        return self.encode(a, prompt);
-    }
-};
-
 // ── tests ──
 
 const testing = std.testing;
@@ -415,33 +383,6 @@ extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 fn barbetDir() ?[:0]const u8 {
     const z = getenv("BLUEMAGPIE_V2_BARBET_DIR") orelse return null;
     return std.mem.span(z);
-}
-
-test "tts_bluemagpie_v2 barbet: the kit tokenizer's ids equal tokenizers' on every recorded prompt" {
-    const path = ops.fixturePath("BARBET") orelse return error.SkipZigTest;
-    const dir = barbetDir() orelse return error.SkipZigTest;
-    const a = testing.allocator;
-    var fx = try ops.Fixture.open(a, path);
-    defer fx.deinit();
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var tok = try Tokenizer.load(io, a, dir);
-    defer tok.deinit();
-    const cases = try fixtureCases(&fx);
-    for (cases.items) |case| {
-        const obj = case.object;
-        const desc: ?[]const u8 = switch (obj.get("description") orelse return error.BadFixture) {
-            .null => null,
-            .string => |s| s,
-            else => return error.BadFixture,
-        };
-        const want = try ops.flatten(a, obj.get("ids") orelse return error.BadFixture);
-        defer a.free(want.data);
-        defer a.free(want.shape);
-        const got = try tok.promptIds(a, desc, try fixtureString(obj, "text"));
-        defer a.free(got);
-        try testing.expectEqual(want.data.len, got.len);
-        for (want.data, got) |w, g| try testing.expectEqual(@as(u32, @intFromFloat(w)), g);
-    }
 }
 
 // V1's live test of the same family (`plugins/tts_bluemagpie/barbet.zig` at add-tts_bluemagpie, "the reference
@@ -527,18 +468,4 @@ fn minRowCosine(x: []const f32, y: []const f32, dim: usize) f32 {
         worst = @min(worst, dot / @sqrt(nx * ny));
     }
     return worst;
-}
-
-fn fixtureCases(fx: *const ops.Fixture) !std.json.Array {
-    return switch (fx.root.object.get("cases") orelse return error.BadFixture) {
-        .array => |items| items,
-        else => error.BadFixture,
-    };
-}
-
-fn fixtureString(obj: std.json.ObjectMap, name: []const u8) ![]const u8 {
-    return switch (obj.get(name) orelse return error.BadFixture) {
-        .string => |s| s,
-        else => error.BadFixture,
-    };
 }
