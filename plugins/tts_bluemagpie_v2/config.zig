@@ -27,6 +27,8 @@ comptime {
     _ = @import("pkuseg.zig");
     _ = @import("taiwanese.zig");
     _ = @import("english.zig");
+    _ = @import("tokens_plan.zig");
+    _ = @import("tokens.zig");
 }
 
 pub const sample_rate = 16000;
