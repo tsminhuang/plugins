@@ -67,6 +67,10 @@ const Engine = struct {
     elasticity: config.Elasticity,
     simplify: config.Simplify,
     vowels: []const []const u8,
+    /// The pack's recording condition, the release's `pristine` (`engine.py:94,254-266`); absent, the renderer is a
+    /// v4d and the flow runs without one. A field, not a load local: the render stack keeps the values by copy, and
+    /// `assertOutsideTheLoadStack` refuses anything the engine keeps that lives in the load's dead frame.
+    rec: ?plan.Rec,
 
     renderer: ops.Weights,
     timing: ops.Weights,
@@ -193,6 +197,8 @@ const LoadError = error{
     MandarinInvalid,
     RenderInvalid,
     GeometryMismatch,
+    RecInvalid,
+    RecMismatch,
 };
 
 /// The text of each refusal, and the code the host shows: static strings, so the host may read `why` after `load`
@@ -231,6 +237,8 @@ fn refusal(err: LoadError) abi.Verdict {
         error.MandarinInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's Mandarin tables do not load"),
         error.RenderInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's weights do not compose the render stack"),
         error.GeometryMismatch => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: config.json's geometry is not the renderer's"),
+        error.RecInvalid => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's recording condition table does not read or is not the release's pristine condition"),
+        error.RecMismatch => abi.Verdict.refuse(.unsupported, "tts_bluemagpie_v2: the pack's recording condition table and its renderer disagree"),
     };
 }
 
@@ -372,6 +380,17 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
     }
     errdefer simplify.deinit();
 
+    // The recording condition, when the config names one: the release renders every pack with `rec_in` under
+    // `REC = 'pristine'` (`engine.py:94,198`), and the table is that condition resolved (`tools/pack_rec.py`). The
+    // renderer's own `flow.rec_in.*` must agree with it; the two checks are below, after the weights load.
+    var rec: ?plan.Rec = null;
+    if (cfg.tables.rec) |path| {
+        rec = config.loadRec(a, dir, path, &diag) catch |err| {
+            log.err("[tts_bluemagpie_v2] {s}: {s} ({s})", .{ path, diag.message, @errorName(err) });
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.RecInvalid;
+        };
+    }
+
     var renderer = try loadWeights(a, root, cfg.renderer, .renderer);
     errdefer renderer.deinit();
     inline for (.{ .{ "base", cfg.base, Weight.base }, .{ "codec", cfg.codec, Weight.codec } }) |which| {
@@ -381,6 +400,19 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
             log.err("[tts_bluemagpie_v2] pack: merging the {s} weights: {s}", .{ which[0], @errorName(err) });
             return if (err == error.OutOfMemory) error.OutOfMemory else error.NamespaceCollision;
         };
+    }
+
+    // The rule of `engine.py:94,198`: `Engine.has_rec = hasattr(flow, 'rec_in')`, and `set_rec(REC)` then always
+    // builds the condition. A pack whose renderer carries `flow.rec_in.*` without the table cannot be rendered the
+    // way the reference renders it; a table on a v4d renderer would make one up.
+    const has_rec = renderer.get("flow.rec_in.0.weight") != null;
+    if (has_rec != (rec != null)) {
+        if (has_rec) {
+            log.err("[tts_bluemagpie_v2] pack: the renderer carries the recording condition (flow.rec_in.*) but config.json's tables.rec names no table; the release renders it with `pristine` (engine.py:94,198), so this pack cannot be rendered as the reference renders it", .{});
+        } else {
+            log.err("[tts_bluemagpie_v2] pack: config.json's tables.rec names a condition but the renderer carries no flow.rec_in.*; a v4d pack is rendered without one (engine.py:198)", .{});
+        }
+        return error.RecMismatch;
     }
 
     var timing_w = try loadWeights(a, root, cfg.timing, .timing);
@@ -475,6 +507,7 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
         .elasticity = el,
         .simplify = simplify,
         .vowels = vowels,
+        .rec = rec,
         .renderer = renderer,
         .timing = timing_w,
         .watermark = watermark_w,
@@ -514,6 +547,7 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
         .renderer = &e.vocab.renderer,
         .timing = &e.vocab.timing,
         .elasticity = &e.elasticity.map,
+        .rec = e.rec,
     }) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: the render stack: {s}", .{@errorName(err)});
         return if (err == error.OutOfMemory) error.OutOfMemory else error.RenderInvalid;

@@ -90,11 +90,13 @@ pub const Pack = struct {
 };
 
 /// The tables the pack carries beside its weights: the two symbol tables and `phone_stats.json`'s elasticity column
-/// (`prosody.py:48-50`, `engine.py:207`).
+/// (`prosody.py:48-50`, `engine.py:207`), and the recording condition when the renderer carries one
+/// (`engine.py:94,198`; absent, the flow is a v4d's and runs without it).
 pub const Tables = struct {
     renderer: *const score.Vocab,
     timing: *const plan.Vocab,
     elasticity: *const std.StringHashMapUnmanaged(f32),
+    rec: ?plan.Rec = null,
 };
 
 /// A request's progress: a stage and step over `total`, and the client's presence.
@@ -191,6 +193,9 @@ pub const Engine = struct {
     renderer_vocab: *const score.Vocab,
     timing_vocab: *const plan.Vocab,
     elasticity: *const std.StringHashMapUnmanaged(f32),
+    /// The release's `pristine` recording condition, copied from the pack's table; null on a v4d renderer
+    /// (`engine.py:94,198`).
+    rec: ?plan.Rec,
     tempo_cal: f64,
 
     pub fn init(a: std.mem.Allocator, s: ops.Stream, pack: Pack, settings: Settings, tables: Tables) Error!Engine {
@@ -223,12 +228,19 @@ pub const Engine = struct {
             .renderer_vocab = tables.renderer,
             .timing_vocab = tables.timing,
             .elasticity = tables.elasticity,
+            .rec = tables.rec,
             .tempo_cal = plan.tempoCal(timing.kindOf(pack.timing) == .flow),
         };
         self.flow = flow.Flow.init(a, pack.renderer, geo) catch |err| {
             log.err("[tts_bluemagpie_v2] engine: the renderer flow: {s}", .{@errorName(err)});
             return err;
         };
+        // The table is the renderer's own condition made explicit: a pack that states one but carries no
+        // `flow.rec_in.*` would be rendered with a term its flow has no input for.
+        if (self.rec != null and self.flow.geo.rec_cols == 0) {
+            log.err("[tts_bluemagpie_v2] engine: the pack states a recording condition but its renderer carries no flow.rec_in.* (engine.py:198)", .{});
+            return error.UnsupportedLayout;
+        }
         self.decode_geo = decodeGeometry(pack.renderer) catch |err| {
             log.err("[tts_bluemagpie_v2] engine: the decoder's geometry: {s}", .{@errorName(err)});
             return err;
@@ -780,7 +792,7 @@ pub const Engine = struct {
         const t: usize = cells.ticks / 2;
         max_t.* = @max(max_t.*, t);
         const valid = try g.ones(&[_]c_int{ 1, @intCast(t) }, .float32);
-        const conds = flow.Conditions{
+        var conds = flow.Conditions{
             .hard = cond.hard,
             .context = cond.context,
             .valid = valid,
@@ -789,6 +801,13 @@ pub const Engine = struct {
             .style = style,
             .style_mask = if (style == null) try g.zeros(&.{1}, .float32) else try g.ones(&.{1}, .float32),
         };
+        // `engine.py:783-785` adds the condition to the conditional set only; the unconditional pass is the zero
+        // condition without it. `set_rec`'s vector and mask (`engine.py:266`) are `[1, 17]`.
+        if (self.rec) |r| {
+            const sh = [_]c_int{ 1, plan.rec_cols };
+            conds.rec = try g.fromSlice(f32, &r.values, &sh);
+            conds.rec_mask = try g.fromSlice(f32, &r.mask, &sh);
+        }
         var unconds = uncond;
         unconds.valid = valid;
 
@@ -919,12 +938,28 @@ fn flowGeometry(w: *const Weights, condition_dim: usize) Error!flow.Geometry {
     var buf: [64]u8 = undefined;
     while (w.get(std.fmt.bufPrint(&buf, "flow.fine.{d}.norm.weight", .{depth}) catch return error.BadConfig) != null) : (depth += 1) {}
     if (depth == 0) return error.BadConfig;
+    // `FlowV6f` (`renderer-v6/model_v6.py:30-46`): `rec_in` takes the 17 standardised values and the 17 mask columns
+    // (`engine.py:266`, `model_v6.py:45`), and `rec_mean`/`rec_sd` are one 17-vector each. Another count is another
+    // release's `REC_COLS`, which this port does not read.
+    var rec_cols: usize = 0;
+    if (w.get("flow.rec_in.0.weight") != null) {
+        const riw = try ops.weight(w, "flow.rec_in.0.weight");
+        const ris: []const c_int = mlx.getShape(riw);
+        const mean = try ops.weight(w, "flow.rec_mean");
+        const sd = try ops.weight(w, "flow.rec_sd");
+        const ms: []const c_int = mlx.getShape(mean);
+        const ss: []const c_int = mlx.getShape(sd);
+        if (ris.len != 2 or ris[1] != 2 * plan.rec_cols or ris[0] != is[0] or
+            ms.len != 1 or ms[0] != plan.rec_cols or ss.len != 1 or ss[0] != plan.rec_cols)
+            return error.BadConfig;
+        rec_cols = plan.rec_cols;
+    }
     return .{
         .latent_dim = latent_dim,
         .width = @intCast(is[0]),
         .depth = depth,
         .condition_dim = condition_dim,
-        .rec_cols = if (w.get("flow.rec_in.0.weight") != null) 17 else 0,
+        .rec_cols = rec_cols,
     };
 }
 
@@ -1034,6 +1069,11 @@ const Ctx = struct {
     /// True when the voice is the prior's: its 32-step sampler runs in float32 on another backend, so the speaker
     /// vector it yields differs in its last bits and the flow's classifier-free guidance carries that through.
     loose: bool = false,
+    /// True for the released checkpoint's fixture. Its flow reads the recording condition (`engine.py:783-785`), a
+    /// per-frame global term: the sampler's latent then agrees to ~8.7e-6 and the decoder's twelve blocks turn that
+    /// into ~1.0e-4 of waveform on a 0.34 peak (measured on the release, `fxr/engine`, 2026-12-14), five times the
+    /// latent's own share, so the waveform bounds are the decoder's gain and not the sampler's.
+    checkpoint: bool = false,
     graph: *Graph,
     a: std.mem.Allocator,
     chunk_waves: std.ArrayList([]f32),
@@ -1114,10 +1154,12 @@ fn onTrace(ctx: ?*anyopaque, trace: Trace) Error!void {
                 .latent => "latent",
                 .decoded => "decoded",
             };
+            const wave: f32 = if (self.loose or self.checkpoint) 2e-4 else 5e-5;
             const bound: f32 = switch (dev.stage) {
                 .uncond_hard, .uncond_context => 0,
                 .tail => 1e-6,
                 .noise => 2e-6,
+                .decoded => wave,
                 .latent => if (self.loose) 5e-3 else 5e-5,
                 else => if (self.loose) 2e-4 else 5e-5,
             };
@@ -1125,7 +1167,7 @@ fn onTrace(ctx: ?*anyopaque, trace: Trace) Error!void {
         },
         .chunk => |y| {
             const e = try self.current();
-            try self.cmp(try jfield(e, "chunk"), y, "chunk", if (self.loose) 2e-4 else 5e-5);
+            try self.cmp(try jfield(e, "chunk"), y, "chunk", if (self.loose or self.checkpoint) 2e-4 else 5e-5);
             try self.chunk_waves.append(self.a, try self.a.dupe(f32, y));
             self.chunk += 1;
         },
@@ -1178,11 +1220,31 @@ test "tts_bluemagpie_v2 engine: the composition matches torch" {
     while (it.next()) |e| try elasticity.put(a, e.key_ptr.*, @floatCast(try jnum(e.value_ptr.*)));
     const geo = try jfield(fx.root, "geometry");
 
+    // The recording condition the fixture's pack carries, when it is a FlowV6f (`model_v6.py:25-27`).
+    var rec: ?plan.Rec = null;
+    if (fx.root.object.get("rec")) |rv| {
+        const vals = try ops.flatten(a, try jfield(rv, "values"));
+        defer {
+            a.free(@constCast(vals.data));
+            a.free(@constCast(vals.shape));
+        }
+        const marks = try ops.flatten(a, try jfield(rv, "mask"));
+        defer {
+            a.free(@constCast(marks.data));
+            a.free(@constCast(marks.shape));
+        }
+        if (vals.data.len != plan.rec_cols or marks.data.len != plan.rec_cols) return error.BadFixture;
+        var r: plan.Rec = undefined;
+        @memcpy(&r.values, vals.data);
+        @memcpy(&r.mask, marks.data);
+        rec = r;
+    }
+
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var engine = try Engine.init(a, s, .{ .renderer = &w, .timing = &w, .watermark = &wm_w, .prior = &prior_w }, .{
         .timing_heads = @intFromFloat(try jnum(try jfield(geo, "timing_heads"))),
-    }, .{ .renderer = &renderer, .timing = &timing_vocab, .elasticity = &elasticity });
+    }, .{ .renderer = &renderer, .timing = &timing_vocab, .elasticity = &elasticity, .rec = rec });
     defer engine.deinit();
 
     var g = Graph.init(a, s);
@@ -1272,7 +1334,11 @@ test "tts_bluemagpie_v2 engine: the composition matches torch" {
             };
         }
 
-        var ctx = Ctx{ .fx = &fx, .case_name = name, .expected = expected, .graph = &g, .a = a, .chunk_waves = .empty, .loose = body.voice_source == .prior };
+        const checkpoint = if (fx.root.object.get("weight_source")) |ws|
+            ws == .string and std.mem.eql(u8, ws.string, "checkpoint")
+        else
+            false;
+        var ctx = Ctx{ .fx = &fx, .case_name = name, .expected = expected, .graph = &g, .a = a, .chunk_waves = .empty, .loose = body.voice_source == .prior, .checkpoint = checkpoint };
         defer {
             for (ctx.chunk_waves.items) |yw| a.free(yw);
             ctx.chunk_waves.deinit(a);
@@ -1296,12 +1362,12 @@ test "tts_bluemagpie_v2 engine: the composition matches torch" {
         var cursor: usize = 0;
         for (chunks, ctx.chunk_waves.items) |c, yw| cursor = try plan.place(a, &assembled, cursor, yw, if (c.first) c.start else null);
         try plan.finish(a, &assembled, cursor, if (body.duration) |d| @as(f64, @floatCast(d)) else null);
-        try ctx.cmp(try jfield(case, "out_before_watermark"), assembled.items, "assembled", if (ctx.loose) 2e-4 else 5e-5);
+        try ctx.cmp(try jfield(case, "out_before_watermark"), assembled.items, "assembled", if (ctx.loose or ctx.checkpoint) 2e-4 else 5e-5);
         // the engine's own waveform, watermark included, is the fixture's `out`
-        try ctx.cmp(try jfield(case, "out"), out.items, "out", if (ctx.loose) 2e-4 else 5e-5);
+        try ctx.cmp(try jfield(case, "out"), out.items, "out", if (ctx.loose or ctx.checkpoint) 2e-4 else 5e-5);
         std.debug.print("[engine] {s} out {d} samples\n", .{ name, res.samples });
         try testing.expectEqual(@as(usize, 0), ctx.bad);
-        const overall: f32 = if (ctx.loose) 5e-3 else 5e-5;
+        const overall: f32 = if (ctx.loose) 5e-3 else if (ctx.checkpoint) 2e-4 else 5e-5;
         try testing.expect(ctx.worst <= overall);
     }
 

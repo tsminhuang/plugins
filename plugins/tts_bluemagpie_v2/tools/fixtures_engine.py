@@ -18,6 +18,7 @@ Every number is the reference's own code at `458703a485`:
     control.plan_chunk                                                renderer-v5/control.py:149-212
     gen_v5.controls                                                   renderer-v5/gen_v5.py:37-48
     SpeechSystem.conditions + model_v2.conditions_v2                  renderer-v2/model_v2.py:158-161
+    Engine.set_rec('pristine') + model_v6.with_rec                    renderer-v5/engine.py:94,254-266, renderer-v6/model_v6.py:60-65
     fast_flow.sample                                                  renderer-v5/fast_flow.py:58-86
     Engine.decode, end_fade_ticks, fade_end, tail_weights, end_ticks   renderer-v5/engine.py:122-155,308-311,437-442
     VoicePrior.sample (noise injected)                                renderer-v5/voice_prior.py:60-73
@@ -50,6 +51,18 @@ from safetensors.torch import save_file
 
 SEED = 20261213
 REF_REV = "458703a485"
+REC = "pristine"        # `engine.py:94`: the reference's own default; `Engine(rec=None)` is the unspecified one
+# `REC_COLS` (`renderer-v6/model_v6.py:25-27`), the order `flow.rec_mean` indexes.
+REC_COLUMNS = ["utmos", "sig", "bak", "ovrl", "floor", "b4_8", "b6_8",
+               "f0_med", "f0_sd", "f0_final", "f0_slope", "peak_sd", "e_sd", "hnr", "bgm", "happy", "angry"]
+
+
+def rec_condition(bundle: Path):
+    """`Engine.set_rec('pristine')` (`engine.py:94,254-266`) as the `(values, mask)` `with_rec` takes: the preset over
+    `REC_COLS` in order, a column it does not name left at NaN -> 0.0 (`nan_to_num`), the mask `isfinite`."""
+    preset = json.loads((Path(bundle) / "tables/rec_presets.json").read_text())[REC]
+    x = torch.tensor([[preset.get(c, float("nan")) for c in REC_COLUMNS]], dtype=torch.float32)
+    return torch.nan_to_num(x), torch.isfinite(x)
 
 # ── the fixture's geometry ──
 COND = 32            # flow / score condition width
@@ -248,13 +261,22 @@ def timing_flow_module(mu):
 
 
 def flow_module(FlowV6f):
+    from model_v6 import enable_rec
+
     torch.manual_seed(SEED + 2)
     flow = FlowV6f(latent_dim=32, width=FLOW_WIDTH, depth=FLOW_DEPTH, condition_dim=COND,
                    identity_dim=192, history_frames=32, history_injection="late")
-    with torch.no_grad():  # the two zero-initialised projections, redrawn as the trained file has them
+    with torch.no_grad():
+        # `enable_rec` (`model_v6.py:49-57`) is what makes the release's renderer a `FlowV6f` on a pack with
+        # `flow.rec_in.*`: mean 0 and sd 1 here, so the preset's own values are what the model reads (the release's
+        # per-column statistics come from its training data, not the bundle).
+        enable_rec(flow, mean=[0.0] * len(REC_COLUMNS), sd=[1.0] * len(REC_COLUMNS))
+        # The zero-initialised projections, redrawn as the trained file has them (`cond_blocks`, `rec_in[-1]`).
         for layer in flow.cond_blocks:
             nn.init.normal_(layer.weight, std=0.02)
             nn.init.normal_(layer.bias, std=0.02)
+        nn.init.normal_(flow.rec_in[2].weight, std=0.02)
+        nn.init.normal_(flow.rec_in[2].bias, std=0.02)
     return flow.eval().requires_grad_(False)
 
 
@@ -286,7 +308,8 @@ def watermark_module():
 
 
 class Composer:
-    def __init__(self, mods, fn_ns, lock_tempo, states, prior, dec, wm):
+    def __init__(self, mods, fn_ns, lock_tempo, states, prior, dec, wm, rec=None):
+        self.rec = rec      # `Engine.set_rec`'s output: (values [1, 17], mask [1, 17]), or None for `rec=None`
         self.cfg, self.score, self.micro, self.bridge, self.cond = mods[:5]
         self.tf = mods[5]
         self.flow = mods[6]
@@ -404,6 +427,9 @@ class Composer:
         import model_v2
 
         cond = model_v2.conditions_v2(self.sys, batch)
+        if self.rec is not None:
+            import model_v6
+            cond = model_v6.with_rec(cond, *self.rec)      # engine.py:783-785: the conditional set only
         un = model_v2.conditions_v2(self.sys, dict(batch, style_mask=torch.tensor([False]), spk_mask=torch.tensor([False])))
         un = types.SimpleNamespace(hard=torch.zeros_like(un.hard), context=torch.zeros_like(un.context),
                                    speaker=un.speaker, speaker_mask=un.speaker_mask, style=un.style, style_mask=un.style_mask)
@@ -452,7 +478,7 @@ def style_of(states: torch.Tensor, shift: int):
     return torch.stack([hs[1:shift + 1].mean(0), hs[shift]])[None], True
 
 
-def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path) -> None:
+def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path, bundle: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     tools = load_tools(plugin, repo)
     FlowConditionsV2, guidance_at, FlowV6f, with_rec, fast_flow, tail_weights, sil = tools["fixtures_flow"].reference(repo)
@@ -504,7 +530,7 @@ def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path) -> None:
     state_ids = {name: v["ids"] for name, v in barbet["states"].items()}
 
     composer = Composer((cfg, score, micro, bridge, cond, tf, flow, system, fast_flow, mu), fn_ns, lock_tempo,
-                        states, prior, dec, wm)
+                        states, prior, dec, wm, rec_condition(bundle))
     composer.tvocab = VOCAB
     composer.sil = sil
 
@@ -750,6 +776,7 @@ def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path) -> None:
         "module": "engine",
         "reference": {"repo": "OpenFormosa/BlueMagpie-TTS-v2", "rev": REF_REV, "barbet": str(barbet_fixture)},
         "seed": SEED,
+        "rec": {"preset": REC, "values": composer.rec[0][0].tolist(), "mask": composer.rec[1][0].int().tolist()},
         "weights": "engine.safetensors",
         "geometry": {"condition_dim": COND, "score_depth": SCORE_DEPTH, "phone_rows": len(RENDERER), "adapter": ADAPTER,
                      "flow_width": FLOW_WIDTH, "flow_depth": FLOW_DEPTH, "latent_dim": 32,
@@ -872,7 +899,8 @@ def real(out: Path, repo: Path, bundle: Path, weights: Path, plugin: Path) -> No
     elasticity = {s: float(np.clip(phone_stats[s][2], 0.4, 1.5)) if s in phone_stats else 1.0 for s in vocab}
 
     composer = Composer((None, system.score, system.microtiming, system.bridge, system.conditioner, None, flow,
-                         system, tools["fixtures_flow"].reference(repo)[4], mu), fn_ns, lock_tempo, states, po, dec, wm_gen)
+                         system, tools["fixtures_flow"].reference(repo)[4], mu), fn_ns, lock_tempo, states, po, dec,
+                        wm_gen, rec_condition(bundle))
     composer.tvocab = tvocab
     composer.sil = "<silence>"
     composer.tm = tm
@@ -990,6 +1018,7 @@ def real(out: Path, repo: Path, bundle: Path, weights: Path, plugin: Path) -> No
                      "decode": {"dim": 1024, "inter": 3072, "n50": 4, "n100": 12, "n_fft": 640, "hop": 160}},
         "timing_flow": False,
         "timing_temperature": 1.0,
+        "rec": {"preset": REC, "values": composer.rec[0][0].tolist(), "mask": composer.rec[1][0].int().tolist()},
         "renderer_vocab": vocab,
         "timing_vocab": tvocab,
         "elasticity": elasticity,
@@ -1029,4 +1058,4 @@ if __name__ == "__main__":
             raise SystemExit("--weights needs --bundle")
         real(a.out, a.repo, a.bundle, a.weights, a.plugin)
     else:
-        main(a.out, a.repo, a.barbet, a.plugin)
+        main(a.out, a.repo, a.barbet, a.plugin, a.bundle or Path.home() / "tmp/bluemagpie-v2/torch")

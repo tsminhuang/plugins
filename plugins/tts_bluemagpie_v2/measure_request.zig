@@ -15,6 +15,7 @@ const ops = @import("ops.zig");
 const engine = @import("engine.zig");
 const request = @import("request.zig");
 const plan = @import("engine_plan.zig");
+const config = @import("config.zig");
 const barbet = @import("barbet.zig");
 
 fn at(v: std.json.Value, key: []const u8) !std.json.Value {
@@ -221,6 +222,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try elasticity.put(a, e.key_ptr.*, @floatCast(std.math.clamp(try num(row[2]), 0.4, 1.5)));
     }
 
+    // the recording condition the pack states (`engine.py:94`): the table `plugin.zig` loads (`config.loadRec`)
+    var rec: ?plan.Rec = null;
+    if (cfg.object.get("tables")) |tables| {
+        if (tables == .object) if (tables.object.get("rec")) |rp| {
+            if (rp != .string) return error.BadFixture;
+            const cond = try readText(a, io, try std.fmt.allocPrint(a, "{s}/{s}/condition.json", .{ dir, rp.string }));
+            var diag: config.Diag = .{};
+            defer diag.deinit();
+            rec = config.parseRec(a, cond, &diag) catch return error.BadFixture;
+        };
+    }
+
     // the fixture: the recorded chunk, its spans and pauses, the recorded states, the body
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, try readText(a, io, fixture_path), .{}) catch return error.BadFixture;
     const case = (try list(root, "cases"))[0];
@@ -330,6 +343,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .renderer = &renderer_vocab,
         .timing = &timing_vocab,
         .elasticity = &elasticity,
+        .rec = rec,
     });
     defer eng.deinit();
     // The fixture's recorded body unless an argument overrides it, so a row states exactly what it rendered.
