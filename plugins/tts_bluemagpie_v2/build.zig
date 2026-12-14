@@ -54,6 +54,22 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| measure_root.linkFramework(fw, .{});
     b.step("measure-load", "Build zig-out/bin/measure-load, the per-file load time and peak RSS")
         .dependOn(&b.addInstallArtifact(measure, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
+
+    // `zig build measure-render -- <pack> <length>`: one request's wall time, stages, peaks and bill.
+    const render_root = b.createModule(.{
+        .root_source_file = b.path("measure_render.zig"),
+        .target = root.resolved_target.?,
+        .optimize = root.optimize,
+        .link_libc = true,
+        .imports = live_imports,
+    });
+    const render_measure = b.addExecutable(.{ .name = "measure-render", .root_module = render_root });
+    render_root.addLibraryPath(.{ .cwd_relative = frameworks });
+    render_root.linkSystemLibrary("mlxc", .{});
+    render_root.addRPath(.{ .cwd_relative = frameworks });
+    for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| render_root.linkFramework(fw, .{});
+    b.step("measure-render", "Build zig-out/bin/measure-render, one request's wall time, stages, peaks and bill")
+        .dependOn(&b.addInstallArtifact(render_measure, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
 }
 
 const live_filters = [_][]const u8{"tts_bluemagpie_v2 "};
