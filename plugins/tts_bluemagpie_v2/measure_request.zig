@@ -95,6 +95,9 @@ const Ctx = struct {
     io: std.Io,
     last: f64,
     stages: Stages = .{},
+    chunk_end_active: usize = 0,
+    peak: usize = 0,
+    peak_stage: []const u8 = "",
 
     fn on(ctx: ?*anyopaque, trace: engine.Trace) engine.Error!void {
         const self: *Ctx = @ptrCast(@alignCast(ctx.?));
@@ -106,6 +109,7 @@ const Ctx = struct {
             .device => |d| {
                 // MLX evaluates lazily; a boundary is only a boundary once its array is materialised.
                 _ = mlx.mlx_array_eval(d.x);
+                self.notePeak(@tagName(d.stage));
                 switch (d.stage) {
                     .hard, .context => self.stages.score += dt,
                     .uncond_hard, .uncond_context => self.stages.uncond += dt,
@@ -114,8 +118,22 @@ const Ctx = struct {
                     else => {},
                 }
             },
-            .chunk => self.stages.assemble += dt,
+            .chunk => {
+                self.stages.assemble += dt;
+                _ = mlx.mlx_get_active_memory(&self.chunk_end_active);
+                self.notePeak("assemble");
+            },
             else => {},
+        }
+    }
+
+    fn notePeak(self: *Ctx, name: []const u8) void {
+        var p: usize = 0;
+        _ = mlx.mlx_get_peak_memory(&p);
+        if (std.c.getenv("BM_PEAK") != null) std.debug.print("[peak] {s} {d} MiB\n", .{ name, p / (1 << 20) });
+        if (p > self.peak) {
+            self.peak = p;
+            self.peak_stage = name;
         }
     }
 };
@@ -282,7 +300,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const body = request.Body{ .text = text, .seed = seed, .steps = steps, .cfg = cfg_scale, .rate = rate, .voice_source = .none, .duration = want_dur };
 
     // 2 warm-ups, then 5 runs; the row reported is the median-wall run
-    const Run = struct { wall: f64, stages: Stages, samples: usize, bill: engine.Bill, cache: usize, active: usize };
+    const Run = struct { wall: f64, stages: Stages, samples: usize, bill: engine.Bill, cache: usize, active: usize, peak_stage: []const u8 };
     var runs_seen: [3]Run = undefined;
     var mlx_peak: usize = 0;
     var runs: usize = 0;
@@ -306,7 +324,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         _ = mlx.mlx_get_cache_memory(&cache1);
         var active1: usize = 0;
         _ = mlx.mlx_get_active_memory(&active1);
-        if (runs >= 1) runs_seen[runs - 1] = .{ .wall = wall, .stages = ctx.stages, .samples = res.samples, .bill = res.bill, .cache = cache1, .active = active1 };
+        if (runs >= 1) runs_seen[runs - 1] = .{ .wall = wall, .stages = ctx.stages, .samples = res.samples, .bill = res.bill, .cache = cache1, .active = active1, .peak_stage = ctx.peak_stage };
         mlx_peak = @max(mlx_peak, peak -| active0);
     }
     const mid = runs_seen[0];
@@ -318,8 +336,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     const audio = @as(f64, @floatFromInt(samples)) / 16000.0;
     const rss = std.posix.getrusage(std.posix.rusage.SELF).maxrss;
-    std.debug.print("RESULT {{\"units\":{d},\"samples\":{d},\"audio_s\":{d:.3},\"mlx_peak\":{d},\"mlx_cache_after\":{d},\"mlx_active_after\":{d},\"rss_peak\":{d},\"wall_ms\":{d:.1},\"bill\":{{\"decode\":{d},\"total\":{d}}}}}\n", .{
-        n_units, samples,       audio,       mlx_peak,   cache_after, active_after,
+    std.debug.print("RESULT {{\"units\":{d},\"samples\":{d},\"audio_s\":{d:.3},\"mlx_peak\":{d},\"peak_stage\":\"{s}\",\"mlx_cache_after\":{d},\"mlx_active_after\":{d},\"rss_peak\":{d},\"wall_ms\":{d:.1},\"bill\":{{\"decode\":{d},\"total\":{d}}}}}\n", .{
+        n_units, samples,       audio,       mlx_peak,   mid.peak_stage, cache_after, active_after,
         rss,     median * 1000, bill.decode, bill.total,
     });
 }

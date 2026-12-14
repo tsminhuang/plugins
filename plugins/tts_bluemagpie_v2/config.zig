@@ -689,17 +689,20 @@ fn requestBill(h: Hints) u64 {
     const latent = 6 * max_t * 32 * 4;
     const flow_constants = 2 * max_t * W * 4;
     const decode = 2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4;
-    // The decoder's working set above the loaded model, measured on the real pack (`measure-request`, Apple M1 Max
-    // 64 GiB, ReleaseFast, one chunk, cache cleared and peak reset before each run): 2,842,872,176 B at 26,240 samples,
-    // 5,993,511,624 at 55,680, 10,042,583,344 at 94,080, 18,589,693,202 at 174,720, 24,978,814,090 at 234,880 — a
-    // line of 1.70..1.73 GB per audio second, so 112,000 B per sample (1.79 GB/s) with headroom. It is the longest
-    // chunk's own audio, and no bound the caps give is shorter than the request's own time line: a protected span
-    // wraps the whole text into one chunk (`control.zig:740-756`), so the chunk's ticks are `ticks` above.
-    const decoder_ws = 112_000 * ticks * 160;
-    // The watermark, before its scope fix, keeps the caller's graph alive: it grows with the request's whole waveform,
-    // measured on `measure-render` at 1.59 GB for 3.08 s, 2.74 GB for 12.32 s and 9.41 GB for 61.6 s (0.125..0.135 GB
-    // per audio second), so 8,438 B per sample (0.135 GB/s).
-    const watermark = 8_438 * samples;
+    // The request's working set above the loaded model, measured on the real pack with the flow sampler's and the
+    // decoder's fixes (`measure-request`, ReleaseFast, one chunk, cache cleared and peak reset, M1 Max 64 GiB):
+    // 1,352,491,816 B at 12,800 samples (0.80 s), 1,874,708,708 at 17,600 (1.10), 2,757,218,816 at 26,240 (1.64),
+    // 5,160,530,088 at 49,280 (3.08), 9,719,163,024 at 94,080 (5.88), 18,024,050,446 at 174,720 (10.92),
+    // 24,229,114,214 at 234,880 (14.68). The peak is linear in the chunk's audio and independent of its unit count
+    // (17 and 64 units at 3.08 s both 5.16 GB), 1.65..1.70 GB per second; 110,000 B per sample (1.76 GB/s) keeps 3.5%
+    // over the steepest run. The stage holding it is the flow sampler's `latent` to about 9 s, the decoder's `decoded`
+    // past that. It is the longest chunk's own audio, and no cap bounds that below the request's own time line: a
+    // protected span wraps the whole text into one chunk (`control.zig:740-756`).
+    const body_ws = 110_000 * ticks * 160;
+    // What grows with the whole request after the watermark's scope fix: on `measure-render`, 61.6 s in 20 chunks
+    // peaked at 2,341 MB (was 9,407 MB before the fix), so 0.038 GB per audio second; 2,500 B per sample (0.04 GB/s)
+    // keeps headroom. A 300 s request therefore reserves 12 GB here on top of its longest chunk.
+    const watermark = 2_500 * samples;
     const assembly = (samples + max_t * 320) * 4;
     // The front end keeps the prompt ids, the units and the markup per chunk: four bytes each, twice over for the
     // growing lists. The chunks' own tokens sum to the text's; the description's tokens repeat in every chunk.
@@ -708,7 +711,7 @@ fn requestBill(h: Hints) u64 {
     // the whole text's tokens), four guard rows per integer run (at most one run per code point), and the encoded
     // ids and offsets of that prompt.
     const number_pass = l_text * 1536 * 4 + 4 * text * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
-    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + decoder_ws +
+    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + body_ws +
         assembly + watermark + frontend + number_pass;
 }
 
@@ -974,9 +977,9 @@ test "tts_bluemagpie_v2 config: the worst request the caps allow is billed to th
         6 * max_t * 32 * 4 +
         2 * max_t * 1024 * 4 +
         2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4 +
-        112_000 * 30000 * 160 +
+        110_000 * 30000 * 160 +
         (samples + max_t * 320) * 4 +
-        8_438 * samples +
+        2_500 * samples +
         (chunks * l_desc + l_text + max_u) * 4 * 2 +
         l_text * 1536 * 4 + 4 * cp * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
     try testing.expectEqual(expected, bill);
