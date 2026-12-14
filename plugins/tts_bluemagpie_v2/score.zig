@@ -237,7 +237,9 @@ pub const Bridge = struct {
         if (ss[2] != self.hidden) return error.BadShape;
         const is = dims(index, 2) orelse return error.BadShape;
         if (is[0] != ss[0]) return error.BadShape;
-        const rows = try g.take(states, index, 1);
+        // MLX's `take` keeps the index axis: `[B, U, H]` taken by a `[B, T]` index is `[B, 1, T, H]`, while
+        // `AcousticBridge` (`acoustic_bridge.py:6-19`) returns `[B, T, C]`. The gather's axis is dropped here.
+        const rows = try g.reshape(try g.take(states, index, 1), &.{ is[0], is[1], @intCast(ss[2]) });
         const y = try g.linear(
             try g.silu(try g.linear(
                 try g.layerNorm(rows, try ops.weight(self.w, "bridge.projection.0.weight"), try ops.weight(self.w, "bridge.projection.0.bias"), eps),
@@ -387,6 +389,9 @@ fn compare(g: *ops.Graph, fx: *ops.Fixture, name: []const u8, part: []const u8, 
     defer a.free(host);
     const want = try caseTensor(fx, "outputs", "{s}.{s}", .{ name, part });
     try testing.expectEqual(want.size(), host.len);
+    const shape = mlx.getShape(got);
+    try testing.expectEqual(want.shape.len, shape.len);
+    for (want.shape, shape) |w, s| try testing.expectEqual(@as(c_int, @intCast(w)), s);
     const d = ops.maxAbs(host, want.data);
     std.debug.print("[score] {s}.{s} {d}: max|d| {e:.3} (peak {d:.4})\n", .{ name, part, host.len, d, ops.peak(want.data) });
     return d;
