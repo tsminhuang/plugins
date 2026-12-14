@@ -1221,8 +1221,10 @@ test "tts_bluemagpie_v2 frontend: a hyphenated Tâi-lô reading takes its sandhi
 // ── the fixture (`tools/fixtures_frontend.py`) ──
 
 // BLUEMAGPIE_V2_FRONTEND_FIXTURE=<out>/frontend.json, with the packs under BLUEMAGPIE_V2_{PKUSEG,MANDARIN,ENGLISH,
-// TAIWANESE,G2P_ZH}_PACK and the Barbet release at BLUEMAGPIE_V2_TOKENS_DIR.
-test "tts_bluemagpie_v2 frontend: the reference's 183 chunks, field by field, and its five refusals" {
+// TAIWANESE,G2P_ZH}_PACK and the Barbet release at BLUEMAGPIE_V2_TOKENS_DIR. The corpus is the reference's serve
+// configuration (`g2p`, the number head, `split_words`, the timing checkpoint), so this test loads the pack's heads
+// and Barbet too; the plan itself is recorded in the same rows (`ticks`, `natural_ticks`, `total`, `end_ticks`, `seg`).
+test "tts_bluemagpie_v2 frontend: the reference's 188 serve-configuration chunks, field by field, and its five refusals" {
     const path = ops.fixturePath("FRONTEND") orelse return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1284,6 +1286,12 @@ test "tts_bluemagpie_v2 frontend: the reference's 183 chunks, field by field, an
     defer g2p.deinit();
     var zh = try loadMandarin(a, zhdia, &segmenter, &lex, .{ .pairs = pairs.items }, null);
     defer zh.deinit(a);
+    // The serve configuration's models (`config.zig`: split_words, the number head, the letter-to-phone head).
+    var heads_w = try ops.loadFile(a, pack, "heads.safetensors");
+    defer heads_w.deinit();
+    var barbet_w = try ops.loadFile(a, pack, "model.safetensors");
+    defer barbet_w.deinit();
+    const bm = try barbet.Barbet.init(&barbet_w);
 
     const deps = Deps{
         .tok = &tok,
@@ -1292,14 +1300,16 @@ test "tts_bluemagpie_v2 frontend: the reference's 183 chunks, field by field, an
         .english = &lex,
         .taiwanese = &tl,
         .g2p = &g2p,
+        .heads = &heads_w,
+        .barbet = &bm,
         .renderer = &renderer,
         .timing = &timing,
         .vowels = vowels.items,
         .english_trained = true,
-        .split_words = false,
+        .split_words = true,
         .tl_ok = renderer.get("nan_u321") != null and timing.get("nan_u321") != null,
-        .number_head = false,
-        .g2p_head = false,
+        .number_head = true,
+        .g2p_head = true,
     };
 
     var g = Graph.init(aa, mlx.mlx_default_gpu_stream_new());
@@ -1330,18 +1340,20 @@ test "tts_bluemagpie_v2 frontend: the reference's 183 chunks, field by field, an
     var it = std.mem.splitScalar(u8, tsv, '\n');
     while (it.next()) |line| {
         if (line.len == 0) continue;
-        var fields: [15][]const u8 = undefined;
+        var fields: [22][]const u8 = undefined;
         var fit = std.mem.splitScalar(u8, line, '\t');
         var nf: usize = 0;
         while (fit.next()) |f| : (nf += 1) fit_fields: {
-            if (nf == 15) break :fit_fields;
+            if (nf == 22) break :fit_fields;
             fields[nf] = f;
         }
-        if (nf != 15) return error.BadFixture;
+        if (nf != 22) return error.BadFixture;
         if (seen_in_case == 0) {
             body = .{
                 .text = try unb64(aa, fields[14]),
+                .duration = if (fields[20].len == 0) null else try std.fmt.parseFloat(f64, fields[20]),
                 .max_chars = try std.fmt.parseInt(u32, fields[4], 10),
+                .fit = std.meta.stringToEnum(request.Fit, fields[21]) orelse return error.BadFixture,
             };
             const desc = try unb64(aa, fields[3]);
             body.description = if (desc.len == 0) null else desc;
@@ -1456,6 +1468,7 @@ fn eqlUnits(want: []const u8, got: []const plan.Unit, scratch: *std.ArrayList(Wa
         };
         try scratch.append(std.testing.allocator, .{ .symbol = sym, .timing = tim, .token = tok, .word_end = wend, .a = a, .b = b });
     }
+    if (scratch.items.len != got.len) std.debug.print("unit count {d} vs {d}: case {s}\n", .{ scratch.items.len, got.len, text });
     try testing.expectEqual(scratch.items.len, got.len);
     for (scratch.items, got, 0..) |x, u, i| {
         if (!std.mem.eql(u8, x.symbol, u.symbol) or !std.mem.eql(u8, x.timing, u.timing))

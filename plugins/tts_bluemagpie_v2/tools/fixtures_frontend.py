@@ -17,6 +17,12 @@ a copy of the checkout, the assets are links into `--bundle`, and `scripts/insta
 code reads them. Every table, including the Mandarin pronounce/pron-stats tables, comes from `--bundle`: the corpus
 is the corpus of that bundle and of nothing else.
 
+The rest of the serve configuration is the reference's own: the English reader with its corpus model (`g2p=True`,
+`engine.py:229`), the number head on Barbet (`engine.py:419-424`), `split_words` (`:237-239`), Barbet's states
+(`:224`, the public release at `--barbet`) and the timing checkpoint (`timing_speech.pt`, `:208`). The timing plan is
+the checkpoint's own and deterministic (`timing.py:161-169`: no noise, no temperature), so its integers are recorded
+and comparable; the tempo estimator is not run (`has_tempo=False`), so `lock_tempo` sees a null tempo.
+
 The vocabulary is the engine's own expression (`engine.py:206`): `vocabulary_v6` over the bundle's
 `base/model_config.json`, with the stressed English rows and 200 unit rows its `renderer_config.json` asks for.
 
@@ -65,7 +71,7 @@ def run_dir(out: Path, repo: Path, bundle: Path, barbet: Path) -> Path:
             shutil.copytree(repo / name, dst, ignore=shutil.ignore_patterns("__pycache__", "models", "data"))
     b = run / "bundle"
     b.mkdir(exist_ok=True)
-    for sub in ("tables", "third_party"):
+    for sub in ("base", "tables", "third_party"):
         (b / sub).mkdir(exist_ok=True)
         for src in (bundle / sub).iterdir():
             if src.is_file() or src.is_dir():
@@ -241,8 +247,9 @@ class Stub:
         self.context = torch.zeros(1, 1, 1)
 
 
-def build(run: Path, mods, repo: Path, bundle: Path):
+def build(run: Path, mods, repo: Path, bundle: Path, barbet: Path):
     import torch
+    sys.path.insert(0, str(repo / "src"))
 
     v6 = vocabulary_v6(mods["repo"])
     base = json.loads((bundle / "base" / "model_config.json").read_text())["phone_vocabulary"]
@@ -271,13 +278,15 @@ def build(run: Path, mods, repo: Path, bundle: Path):
     r.nan_mode = False
     r.nan_base = "zh"
     r.english = True
-    r.number_reader = lambda: None
+    r.numbers = None
     r.nan_numerals = lambda t: t
     r.lex = mods["stress"].StressLexicon()
-    # This corpus is the model-free front end: g2p=False and no reader, so no text asks the neural n-best and
-    # `split_compounds` does not run (`engine.py:951`). The head and the reader are the next corpus (needs Barbet).
-    r.reader = None
-    r.split_words = False
+    # The serve configuration (`engine.py:208-239`): the reader with its corpus model, split_words, and the number
+    # head on Barbet, which also supplies the states the timing model and the number head read.
+    from english_g2p import Reader
+    r.reader = Reader(model=True)
+    r.split_words = True
+    r.numbers = True
     r.has_stress = True
     r.has_tempo = False
     r.timing_flow = False
@@ -289,7 +298,25 @@ def build(run: Path, mods, repo: Path, bundle: Path):
     r.rec = None
     r.tail_guidance = None
     r.prior = None
-    r.tm = Stub.Plan()
+    from barbet_speech.checkpoint_adapter import load_release
+    lm, tok_lm = load_release(str(barbet))
+    lm.eval()
+    hidden = {}
+
+    def states(ids):
+        key = tuple(int(x) for x in ids)
+        if key not in hidden:
+            with torch.no_grad():
+                hidden[key] = lm.model(input_ids=torch.tensor([list(key)]), attention_mask=torch.ones(1, len(key), dtype=torch.long),
+                                       use_cache=False, return_dict=True).last_hidden_state[0].float()
+        return hidden[key]
+
+    r.lm, r.tok, r.states = lm, tok_lm, states
+    from timing_v7 import load_timing, vocabulary_of
+    r.tm, _tm_step = load_timing(str(bundle / "timing_speech.pt"), "cpu")
+    # The timing model reads its own rows (`engine.py:210`): a phone the checkpoint lacks falls back in `_prepare`
+    # (`engine.py:718`), so the two tables are kept apart.
+    r.tvocab = {name: i for i, name in enumerate(vocabulary_of(r.tm))}
     r.system = Stub()
     r.cam = lambda y: None
     r.prominence = lambda phones, syl_of, d: __import__("numpy").zeros(len(phones), bool)
@@ -309,9 +336,18 @@ def build(run: Path, mods, repo: Path, bundle: Path):
 
     r.frontend = frontend
     r.render_ids = render_ids
-    r.states = lambda ids: torch.zeros(len(ids), 1536)
+
+    def number_reader():
+        # `Engine.number_reader` (`engine.py:419-424`); the head's path is linked by install_assets.py.
+        if r.numbers is True:
+            sys.path.insert(0, str(run / "reading"))
+            from num_reader import NumberReader
+            r.numbers = NumberReader(r) if (run / "reading" / "models" / "num_head.pt").exists() else False
+        return r.numbers or None
+
+    r.number_reader = number_reader
     r.zh_text = lambda text: text
-    r.end_ticks = lambda: None
+    r.end_ticks = lambda: None if (r.nan_mode or r.tl_tag) else int(round(0.3 * 100))
     return r
 
 
@@ -335,8 +371,9 @@ LAYOUT = [
 
 def layout_cases(ref, run: Path, mods) -> list:
     out = []
-    for text, max_chars in LAYOUT:
-        chunks, segs, _emb, _src = ref._layout(text, None, None, 0, 8, 2.5, 1.0, max_chars, "none", None, None, "auto")
+    cases = [(t[0], t[1], None, "auto") for t in LAYOUT] + LAYOUT_TIMED
+    for text, max_chars, duration, fit in cases:
+        chunks, segs, _emb, _src = ref._layout(text, None, None, 0, 8, 2.5, 1.0, max_chars, "none", None, duration, fit)
         P = mods["control"].parse(text, True, None, None)
         rec = []
         for c in chunks:
@@ -349,10 +386,27 @@ def layout_cases(ref, run: Path, mods) -> list:
             pauses = [[len(P.text[:max(0, p)].encode()) - base, sec] for p, sec in ctl["pauses"]]
             seg = segs[c["seg"]]
             rec.append(dict(text=c["text"], lead=ctl.get("lead"), first=bool(c["first"]),
-                            start=seg["start"], spans=spans, pauses=pauses))
-        out.append(dict(text=text, max_chars=max_chars, duration=None, chunks=rec))
+                            start=seg["start"], seg=c["seg"], total=c.get("total"), natural=c.get("natural"),
+                            spans=spans, pauses=pauses))
+        out.append(dict(text=text, max_chars=max_chars, duration=duration, fit=fit,
+                        segs=[{k: v for k, v in s_.items()} for s_ in segs], chunks=rec))
     return out
 
+
+# A window and a fit, on the same text with and without cues (`engine.py:947-1001`). `{@0-1s}` is a cue.
+LAYOUT_TIMED = [
+    ("你好世界", 60, 2.5, "auto"), ("你好世界", 60, 2.5, "fill"), ("你好世界", 60, 2.5, "max"),
+    ("今天天氣很好，我們去公園散步吧。", 60, 1.0, "fill"),
+    ("{@0-1s}你好世界", 60, None, "auto"), ("{@0-0.6s}你好世界", 60, None, "auto"),
+    ("{@0-1s}你好世界{@1-2s}再見", 60, None, "auto"),
+]
+PREPARE_TIMED = [
+    ("你好世界", None, 2.5, "auto", 60),
+    ("你好世界", None, 2.5, "fill", 60),
+    ("你好世界", None, 2.5, "max", 60),
+    ("{@0-1s}你好世界", None, None, "auto", 60),
+    ("{@0-1s}你好世界{@1-2s}再見", None, None, "auto", 60),
+]
 
 PREPARE = [
     ("你好世界", None), ("你好，世界。", None), ("今天天氣很好，我們去公園散步吧。", None),
@@ -416,11 +470,10 @@ PREPARE = [
 
 def prepare_cases(ref, run: Path, mods, sil) -> list:
     out = []
-    for case in PREPARE:
-        text, desc = case[0], case[1]
-        max_chars = case[2] if len(case) > 2 else 60
+    cases = [(t[0], t[1], None, "auto", t[2] if len(t) > 2 else 60) for t in PREPARE] + PREPARE_TIMED
+    for text, desc, duration, fit, max_chars in cases:
         try:
-            chunks, segs, _emb, _src = ref._layout(text, desc, None, 0, 8, 2.5, 1.0, max_chars, "none", None, None, "auto")
+            chunks, segs, _emb, _src = ref._layout(text, desc, None, 0, 8, 2.5, 1.0, max_chars, "none", None, duration, fit)
         except Exception:
             continue
         recs = []
@@ -444,14 +497,18 @@ def prepare_cases(ref, run: Path, mods, sil) -> list:
                                   word_end=(k + 1 == len(tok) or tok[k + 1] != tok[k]),
                                   char_a=char_of[k][0], char_b=char_of[k][1]))
             seg = segs[c["seg"]]
-            recs.append(dict(text=c["text"], prompt_ids=[int(x) for x in cap["ids"]], shift=int(cap["shift_tok"]),
+            recs.append(dict(ticks=int(info["ticks"]), natural_ticks=int(info["natural_ticks"]), lead_ticks=int(info["lead_ticks"]),
+                             total=None if c.get("total") is None else int(c["total"]), end_ticks=ref.end_ticks(),
+                             seg=int(c["seg"]),
+                             text=c["text"], prompt_ids=[int(x) for x in cap["ids"]], shift=int(cap["shift_tok"]),
                              # The front end numbers its words against the user-only prompt (`frontend_cs.py:59-62`);
                              # `_prepare` moves them past the description block (`engine.py:695`, `shift_tok`) and the
                              # leading silence too (`:771`), so the recorded number is in the engine prompt's coordinates.
                              prefix_token=int(cap["prefix_token"]) + int(cap["shift_tok"]),
                              lm_text=cap["lm_text"], units=units, spans=spans, pauses=pauses,
                              lead=c["ctl"].get("lead"), first=bool(c["first"]), start=seg["start"]))
-        out.append(dict(text=text, description=desc, rate=1.0, max_chars=max_chars, chunks=recs))
+        out.append(dict(text=text, description=desc, rate=1.0, max_chars=max_chars, duration=duration, fit=fit,
+                        segs=[{k: v for k, v in s_.items()} for s_ in segs], chunks=recs))
     return out
 
 
@@ -467,7 +524,7 @@ def b64(text):
 def write_tsv(path: Path, prepare: list) -> None:
     """One line per chunk, tab separated, so the live test reads plain slices instead of the JSON tree:
     case, case_chunks, text, description, max_chars, prompt_ids, shift, prefix_token, spans, pauses, lead, first,
-    start, units, request.  `request` is the case's text as it was asked (markup included), so a case whose
+    start, units, request, ticks, natural_ticks, total, end_ticks, seg, duration, fit.  `request` is the case's text as it was asked (markup included), so a case whose
     reference spans or pauses come from markup is replayed with that markup.  `units` is `symbol US timing US token US word_end US char_a US char_b` joined by `;`; a missing
     optional is empty."""
     lines = []
@@ -479,10 +536,15 @@ def write_tsv(path: Path, prepare: list) -> None:
             pauses = ";".join(f"{x[0]}:{x[1]}" for x in chunk["pauses"])
             lead = "" if chunk["lead"] is None else str(chunk["lead"])
             start = "" if chunk["start"] is None else repr(chunk["start"])
+            total = "" if chunk["total"] is None else str(int(chunk["total"]))
+            end = "" if chunk["end_ticks"] is None else str(int(chunk["end_ticks"]))
             lines.append("\t".join([str(i), str(len(case["chunks"])), b64(chunk["text"]), b64(case["description"]),
                                      str(case["max_chars"]), ",".join(str(t) for t in chunk["prompt_ids"]),
                                      str(chunk["shift"]), str(chunk["prefix_token"]), spans, pauses, lead,
-                                     "1" if chunk["first"] else "0", start, units, b64(case["text"])]))
+                                     "1" if chunk["first"] else "0", start, units, b64(case["text"]),
+                                     str(int(chunk["ticks"])), str(int(chunk["natural_ticks"])), total, end,
+                                     str(int(chunk.get("seg", 0))),
+                                     "" if case["duration"] is None else repr(case["duration"]), case["fit"]]))
     path.write_text("\n".join(lines) + "\n")
 
 
@@ -514,7 +576,7 @@ def main(argv):
     mods["with_rec"] = lambda cond, *rec: cond
     mods["tail_weights"] = lambda units, frames, sec: np.zeros(frames, np.float32)
     ns = methods(a.repo.resolve(), mods)
-    ref = build(run, mods, a.bundle.resolve(), a.bundle.resolve())
+    ref = build(run, mods, a.repo.resolve(), a.bundle.resolve(), a.barbet.resolve())
     ref._layout = ns["_layout"].__get__(ref)
     ref._prepare = ns["_prepare"].__get__(ref)
     ref.split_compounds = ns["split_compounds"].__get__(ref)
