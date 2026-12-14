@@ -420,6 +420,56 @@ def check_pack(pack, bundle):
             raise SystemExit(f"{pack}: {name} is {got}, the sidecar records {info['sha256']}")
 
 
+# Sentences where a particle or function word lands sentence-final and mid-sentence, plus the words whose real
+# `pron_stats.json`/dictionary rows carry a toneless pronunciation (了 的 得 地 著 們, 東西 朋友 時候 先生 …).
+NEUTRAL = [
+    "今天天氣很好，我們去公園散步吧。",
+    "我們走吧。",
+    "好吧，我們明天再來。",
+    "你先吃吧，我不餓。",
+    "是嗎？",
+    "真的嗎，我怎麼不知道。",
+    "這樣嗎，我再想想。",
+    "你呢？",
+    "我很好，你呢，最近忙嗎？",
+    "好啊！",
+    "好啊，那就這樣吧。",
+    "啊，我忘了帶鑰匙。",
+    "他來了。",
+    "他來了，我們就開始吧。",
+    "我吃飽了，你呢？",
+    "這是我的書。",
+    "這是我的，那是你的。",
+    "我的手機沒電了。",
+    "他慢慢地走。",
+    "他慢慢地，走了過來。",
+    "慢慢地來，不要急。",
+    "他跑得快。",
+    "他跑得快，我追不上。",
+    "你說得對。",
+    "他看著我。",
+    "他看著我，一句話也沒說。",
+    "我看著窗外的雨。",
+    "我們，是最好的朋友。",
+    "你們先去，我們隨後就來。",
+    "他來說了幾句話。",
+    "你來，我告訴你一件事。",
+    "你去哪裡？",
+    "你去，我就去。",
+    "你先去，我馬上到。",
+    "我的朋友來了。",
+    "這些東西多少錢？",
+    "你什麼時候來？",
+    "先生，請問車站在哪裡？",
+    "學生們都在教室裡。",
+    "小孩子在公園玩。",
+    "媽媽，我回來了。",
+    "謝謝你，麻煩你了。",
+    "對不起，我來晚了。",
+    "沒關係，我們慢慢來。",
+]
+
+
 def real_corpus(bundle, repo, cs):
     """The reference's own Taiwanese-Mandarin text (`eval/zh_tw_300.txt`, `eval/cs_100.txt`) plus cases the real
     tables decide: memo-only words, the statistics' multi-reading words, the dictionary's polyphonic words, the G2P
@@ -432,6 +482,13 @@ def real_corpus(bundle, repo, cs):
         corpus_files.append((rel, len(lines)))
         for line in lines:
             cases.append({"text": line, "overrides": [], "corpus": True})
+
+    # Sentence-final particles and words the real statistics or dictionary read toneless, in both positions: the
+    # reading is `frontend.py:37-50`'s stats-then-dictionary choice, which the 400 corpus lines rarely exercise.
+    neutral = NEUTRAL
+    corpus_files.append(("tools/fixtures_mandarin.py NEUTRAL", len(neutral)))
+    for line in neutral:
+        cases.append({"text": line, "overrides": [], "corpus": True})
 
     dictionary = read_dictionary_words(bundle / "third_party/mfa_mandarin/dictionary/mandarin_taiwan_mfa.dict")
     memo = json.loads((bundle / "tables/pronunciation_memo.json").read_text(encoding="utf-8"))["words"]
