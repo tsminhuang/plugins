@@ -656,6 +656,13 @@ fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
     return h;
 }
 
+/// What the machine grants one request: Metal's recommended working set, else the host RAM it reports. 0 = the host
+/// stated neither, and a request is never refused on a number it did not give.
+pub fn grant(m: *const abi.Machine) u64 {
+    if (m.gpu_working_set != 0) return m.gpu_working_set;
+    return m.ram_total;
+}
+
 fn requestBill(h: Hints) u64 {
     // The longest chunk is the whole text: a protected span can wrap it, and the text is what the front end reads.
     const text = h.text_cp;
@@ -682,6 +689,17 @@ fn requestBill(h: Hints) u64 {
     const latent = 6 * max_t * 32 * 4;
     const flow_constants = 2 * max_t * W * 4;
     const decode = 2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4;
+    // The decoder's working set above the loaded model, measured on the real pack (`measure-request`, Apple M1 Max
+    // 64 GiB, ReleaseFast, one chunk, cache cleared and peak reset before each run): 2,842,872,176 B at 26,240 samples,
+    // 5,993,511,624 at 55,680, 10,042,583,344 at 94,080, 18,589,693,202 at 174,720, 24,978,814,090 at 234,880 — a
+    // line of 1.70..1.73 GB per audio second, so 112,000 B per sample (1.79 GB/s) with headroom. It is the longest
+    // chunk's own audio, and no bound the caps give is shorter than the request's own time line: a protected span
+    // wraps the whole text into one chunk (`control.zig:740-756`), so the chunk's ticks are `ticks` above.
+    const decoder_ws = 112_000 * ticks * 160;
+    // The watermark, before its scope fix, keeps the caller's graph alive: it grows with the request's whole waveform,
+    // measured on `measure-render` at 1.59 GB for 3.08 s, 2.74 GB for 12.32 s and 9.41 GB for 61.6 s (0.125..0.135 GB
+    // per audio second), so 8,438 B per sample (0.135 GB/s).
+    const watermark = 8_438 * samples;
     const assembly = (samples + max_t * 320) * 4;
     // The front end keeps the prompt ids, the units and the markup per chunk: four bytes each, twice over for the
     // growing lists. The chunks' own tokens sum to the text's; the description's tokens repeat in every chunk.
@@ -690,7 +708,8 @@ fn requestBill(h: Hints) u64 {
     // the whole text's tokens), four guard rows per integer run (at most one run per code point), and the encoded
     // ids and offsets of that prompt.
     const number_pass = l_text * 1536 * 4 + 4 * text * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
-    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + assembly + frontend + number_pass;
+    return prompt_rows + unit_rows + conditions + latent + flow_constants + decode + decoder_ws +
+        assembly + watermark + frontend + number_pass;
 }
 
 // ── tests ──
@@ -948,17 +967,25 @@ test "tts_bluemagpie_v2 config: the worst request the caps allow is billed to th
     const max_t: u64 = 30000 / 2 + 2;
     const samples: u64 = 300 * 16000;
     const chunks: u64 = 2 * cp + 1;
+    // The decoder works on the longest chunk, which no cap bounds below the request's own time line.
     const expected = max_l * 1536 * 4 +
         2 * max_u * 1536 * 4 +
         4 * max_t * 768 * 4 +
         6 * max_t * 32 * 4 +
         2 * max_t * 1024 * 4 +
         2 * max_t * 320 * 4 + 2 * max_t * 3072 * 4 +
+        112_000 * 30000 * 160 +
         (samples + max_t * 320) * 4 +
+        8_438 * samples +
         (chunks * l_desc + l_text + max_u) * 4 * 2 +
         l_text * 1536 * 4 + 4 * cp * 1536 * 4 + l_text * (4 + 2 * @sizeOf(usize));
     try testing.expectEqual(expected, bill);
     // The parts the caps do not bound: the number reader's pass over the sentence (its Barbet forward is a whole
     // prompt) and the description's tokens in each of the 2001 chunks.
     try testing.expect(bill >= l_text * 1536 * 4 and bill >= chunks * l_desc * 4);
+}
+test "tts_bluemagpie_v2 config: the grant is the working set, else the host RAM, and never invented" {
+    try testing.expectEqual(@as(u64, 48 << 30), grant(&.{ .gpu_working_set = 48 << 30, .ram_total = 64 << 30 }));
+    try testing.expectEqual(@as(u64, 64 << 30), grant(&.{ .ram_total = 64 << 30 }));
+    try testing.expectEqual(@as(u64, 0), grant(&.{}));
 }

@@ -562,6 +562,19 @@ fn step(env: *anyopaque, req: *const abi.Request, progress: *const abi.Progress)
     }
     const body = parsed.body;
 
+    // A request whose reserved peak is past what the machine grants is refused here, by name, before any GPU work:
+    // the ABI puts that refusal in `step` (`abi/media.zig:174-175`), and the bill is the number the scheduler reserved.
+    if (req.machine) |m| {
+        const grant = config.grant(m);
+        if (grant != 0) {
+            const need = config.billRequest(e.dir, m, abi.Str.of(req.body.slice()));
+            if (need > grant) {
+                log.err("[tts_bluemagpie_v2] request: needs {d} B, the machine grants {d} B", .{ need, grant });
+                return req.refuseFmt(.unsupported, "the request is past this machine's memory", "this request would need {d} bytes at its peak; this machine can take {d}", .{ need, grant });
+            }
+        }
+    }
+
     var arena = std.heap.ArenaAllocator.init(e.a);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -873,7 +886,9 @@ test "tts_bluemagpie_v2 plugin: the render stack points into the engine, never i
     const root = std.mem.span(env);
     var fs = FsDir{ .root = root };
     const dir = fs.packDir();
-    var ctx = abi.LoadCtx{ .model_dir = abi.Str.of(root), .dir = &dir };
+    // The stack allocates on a stream (`Engine.init`), as the host gives one on every load.
+    const gpu = kit.mlx.mlx_default_gpu_stream_new();
+    var ctx = abi.LoadCtx{ .model_dir = abi.Str.of(root), .dir = &dir, .stream = .{ .ctx = gpu } };
     kit.mlx.installErrorHandler();
     const e = try loadPack(a, &ctx);
     defer unload(e);

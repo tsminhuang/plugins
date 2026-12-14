@@ -70,6 +70,22 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| render_root.linkFramework(fw, .{});
     b.step("measure-render", "Build zig-out/bin/measure-render, one request's wall time, stages, peaks and bill")
         .dependOn(&b.addInstallArtifact(render_measure, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
+
+    // `zig build measure-request -- <pack> <units> [duration s]`: one chunk's peak against its audio length.
+    const req_root = b.createModule(.{
+        .root_source_file = b.path("measure_request.zig"),
+        .target = root.resolved_target.?,
+        .optimize = root.optimize,
+        .link_libc = true,
+        .imports = live_imports,
+    });
+    const req_measure = b.addExecutable(.{ .name = "measure-request", .root_module = req_root });
+    req_root.addLibraryPath(.{ .cwd_relative = frameworks });
+    req_root.linkSystemLibrary("mlxc", .{});
+    req_root.addRPath(.{ .cwd_relative = frameworks });
+    for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| req_root.linkFramework(fw, .{});
+    b.step("measure-request", "Build zig-out/bin/measure-request, one chunk's peak against its audio length")
+        .dependOn(&b.addInstallArtifact(req_measure, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
 }
 
 const live_filters = [_][]const u8{"tts_bluemagpie_v2 "};
