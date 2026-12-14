@@ -369,23 +369,48 @@ pub fn sample(f: *const Flow, g: *Graph, cond: Conditions, uncond: ?Conditions, 
     const vm = if (cfg) try g.concat(&.{ valid, valid }, 0) else valid;
     const batch: usize = if (cfg) 2 * b else b;
 
+    // One Euler step at a time: the step's tensors live in a child scope, its result is materialised before that
+    // scope ends, and the previous latent is released once nothing needs it. MLX is lazy, so one graph for all eight
+    // steps keeps every step's intermediates alive together.
     var z = z0;
+    var owned = false;
     for (rows, 0..) |row, k| {
-        const at = @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(steps));
-        const time = try g.full(&[_]c_int{@intCast(batch)}, try g.scalar(at, .float32), .float32);
-        const v = if (cfg) blk: {
-            const out = try velocity(f, g, try g.concat(&.{ z, z }, 0), time, c, vm);
-            const lo = try g.sliceAxis(out, 0, 0, @intCast(b));
-            const hi = try g.sliceAxis(out, 0, @intCast(b), @intCast(2 * b));
-            break :blk switch (row) {
-                .uniform => |s| try blend(g, lo, hi, try g.scalarLike(hi, s)),
-                .frames => |w| try blend(g, lo, hi, try g.fromSlice(f32, w, &[_]c_int{ 1, @intCast(frames), 1 })),
-            };
-        } else try velocity(f, g, z, time, c, valid);
-        const step = try g.div(v, try g.scalarLike(v, @floatFromInt(steps)));
-        z = try g.mul(try g.add(z, step), try g.expandDims(valid, -1));
+        var sc = g.scope();
+        const next = step(f, &sc, z, c, valid, vm, b, frames, row, k, steps, cfg, batch) catch |err| {
+            sc.deinit();
+            return err;
+        };
+        const r = g.keep(next) catch |err| {
+            sc.deinit();
+            return err;
+        };
+        mlx.check(mlx.mlx_array_eval(r)) catch |err| {
+            sc.deinit();
+            return err;
+        };
+        sc.deinit();
+        if (owned) g.drop(z);
+        z = r;
+        owned = true;
     }
     return z;
+}
+
+/// One Euler step on `g` (the step's own scope): the guided velocity and the latent it advances to.
+fn step(f: *const Flow, g: *Graph, z: Array, c: Constants, valid: Array, vm: Array, b: usize, frames: usize, row: Row, k: usize, steps: usize, cfg: bool, batch: usize) !Array {
+    const at = @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(steps));
+    const time = try g.full(&[_]c_int{@intCast(batch)}, try g.scalar(at, .float32), .float32);
+    const v = if (cfg) blk: {
+        const out = try velocity(f, g, try g.concat(&.{ z, z }, 0), time, c, vm);
+        const lo = try g.sliceAxis(out, 0, 0, @intCast(b));
+        const hi = try g.sliceAxis(out, 0, @intCast(b), @intCast(2 * b));
+        break :blk switch (row) {
+            .uniform => |s| try blend(g, lo, hi, try g.scalarLike(hi, s)),
+            .frames => |w| try blend(g, lo, hi, try g.fromSlice(f32, w, &[_]c_int{ 1, @intCast(frames), 1 })),
+        };
+    } else try velocity(f, g, z, time, c, valid);
+    const delta = try g.div(v, try g.scalarLike(v, @floatFromInt(steps)));
+    return g.mul(try g.add(z, delta), try g.expandDims(valid, -1));
 }
 
 /// `u + g * (v - u)` with `v` the conditional pass (`lo` in the batched layout) and `u` the unconditional one;

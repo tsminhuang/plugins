@@ -1,7 +1,7 @@
 //! The render measurement: one request length, rendered on the real pack through `Engine.init`, 2 warm-ups then 5
 //! runs, with the engine's own bill beside the peaks and the wall time of each stage the engine exposes.
 //!
-//!     zig build measure-render -- <pack dir> <short|medium|recorded|composed20|caps|decode<T>>
+//!     zig build measure-render -- <pack dir> <short|medium|recorded|composed20|caps|decode<T>> [duration] [steps] [cfg] [rate] [none|prior|anchor]
 //!
 //! The chunk inputs are the recorded ones of `BLUEMAGPIE_V2_ENGINE_FIXTURE`, built without their `states` so the
 //! pack's Barbet runs on the prompt ids (the reference's own path): `short` is the recorded chunk cut to its first 6
@@ -89,14 +89,12 @@ fn merge(dst: *ops.Weights, src: *ops.Weights) !void {
 /// `decode<T>`: 2 warm-ups then 5 runs of `CausalVocosDecoder.decode` on a `T`-frame latent, each in a fresh graph,
 /// with the weights already loaded and evaluated, the peak counter reset and the cache left alone.
 fn runDecode(a: std.mem.Allocator, io: std.Io, dir: []const u8, frames: usize) !void {
-    const t_files = nowMs(io);
     var renderer = try ops.loadFile(a, dir, "renderer.safetensors");
     defer renderer.deinit();
     var base = try ops.loadFile(a, dir, "base.safetensors");
     try merge(&renderer, &base);
     var codec = try ops.loadFile(a, dir, "codec.safetensors");
     try merge(&renderer, &codec);
-    const load_ms = nowMs(io) - t_files;
 
     const z_data = try a.alloc(f32, frames * 32);
     for (z_data, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.01) * 0.5;
@@ -128,9 +126,9 @@ fn runDecode(a: std.mem.Allocator, io: std.Io, dir: []const u8, frames: usize) !
     }
     std.mem.sort(f64, &walls, {}, std.sort.asc(f64));
     const rss = std.posix.getrusage(std.posix.rusage.SELF).maxrss;
-    std.debug.print("RESULT {{\"length\":\"decode\",\"frames\":{d},\"audio_s\":{d:.3},\"samples\":{d},\"median_ms\":{d:.1},\"max_ms\":{d:.1},\"mlx_peak\":{d},\"rss_peak\":{d},\"load_ms\":{d:.1}}}\n", .{
+    std.debug.print("RESULT {{\"length\":\"decode\",\"frames\":{d},\"audio_s\":{d:.3},\"samples\":{d},\"median_ms\":{d:.1},\"max_ms\":{d:.1},\"mlx_peak\":{d},\"rss_peak\":{d}}}\n", .{
         frames,   @as(f64, @floatFromInt(samples)) / 16000.0, samples, walls[2] * 1000.0, walls[4] * 1000.0,
-        peak_max, rss,                                        load_ms,
+        peak_max, rss,
     });
 }
 
@@ -198,12 +196,41 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const a = std.heap.c_allocator;
     const argv = init.args.vector;
     if (argv.len < 3) {
-        std.debug.print("usage: measure-render <pack dir> <short|medium|recorded|composed20|caps|decode<T>>\n", .{});
+        std.debug.print("usage: measure-render <pack dir> <length> [duration] [steps] [cfg] [rate] [none|prior|anchor]\n", .{});
         return error.BadArgs;
     }
     const dir = std.mem.span(argv[1]);
     const which = std.mem.span(argv[2]);
     const io = std.Io.Threaded.global_single_threaded.io();
+    // The body, as arguments like `measure-request`: the plugin's default body unless overridden, never a fixture's.
+    const arg_u32 = struct {
+        fn of(v: ?[*:0]const u8, fallback: u32) !u32 {
+            const s = v orelse return fallback;
+            return std.fmt.parseInt(u32, std.mem.span(s), 10);
+        }
+    }.of;
+    const arg_f64 = struct {
+        fn of(v: ?[*:0]const u8, fallback: f64) !f64 {
+            const s = v orelse return fallback;
+            return std.fmt.parseFloat(f64, std.mem.span(s));
+        }
+    }.of;
+    const want_dur: ?f64 = if (argv.len > 3) (std.fmt.parseFloat(f64, std.mem.span(argv[3])) catch {
+        std.debug.print("duration must be a number\n", .{});
+        return error.BadArgs;
+    }) else null;
+    const b_steps: u32 = if (argv.len > 4) (arg_u32(argv[4], 8) catch return error.BadArgs) else 8;
+    const b_cfg: f64 = if (argv.len > 5) (arg_f64(argv[5], 2.5) catch return error.BadArgs) else 2.5;
+    const b_rate: f64 = if (argv.len > 6) (arg_f64(argv[6], 1.0) catch return error.BadArgs) else 1.0;
+    const b_voice: request.VoiceSource = blk: {
+        if (argv.len <= 7) break :blk .none;
+        const v = std.mem.span(argv[7]);
+        if (std.mem.eql(u8, v, "none")) break :blk .none;
+        if (std.mem.eql(u8, v, "prior")) break :blk .prior;
+        if (std.mem.eql(u8, v, "anchor")) break :blk .anchor;
+        std.debug.print("voice must be none, prior or anchor\n", .{});
+        return error.BadArgs;
+    };
     // `decode<T>`: the decoder alone on a `T`-frame latent, `T * 320` samples out, so its peak can be read against
     // chunk audio seconds without the timing model standing in the way.
     if (std.mem.startsWith(u8, which, "decode")) {
@@ -256,9 +283,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const cj = (try list(case, "chunks"))[0];
     const body_j = try at(case, "body");
     const seed: u64 = @intFromFloat(try num(try at(body_j, "seed")));
-    const steps: u32 = @intFromFloat(try num(try at(body_j, "steps")));
-    const cfg_scale: f32 = @floatCast(try num(try at(body_j, "cfg")));
-    const rate: f64 = try num(try at(body_j, "rate"));
     const text = try strAt(cj, "text");
     const prompt_ids_j = try list(cj, "prompt_ids");
     const prompt_ids = try a.alloc(u32, prompt_ids_j.len);
@@ -324,10 +348,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .start = null,
         .first = k == 0,
     };
-    const code_points = (try std.unicode.utf8CountCodepoints(text)) * n_chunks;
 
     // the load, through `Engine.init` on the pack's files
-    const t_files = nowMs(io);
     var renderer = try ops.loadFile(a, dir, Files[0]);
     defer renderer.deinit();
     var base = try ops.loadFile(a, dir, Files[1]);
@@ -346,10 +368,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try ops.touch(&timing);
     try ops.touch(&voice);
     try ops.touch(&barbet_w);
-    const load_ms = nowMs(io) - t_files;
 
     const s = mlx.mlx_default_gpu_stream_new();
-    const t_init = nowMs(io);
     var eng = try engine.Engine.init(a, s, .{
         .renderer = &renderer,
         .timing = &timing,
@@ -362,14 +382,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .elasticity = &elasticity,
     });
     defer eng.deinit();
-    const init_ms = nowMs(io) - t_init;
     var body_text: []const u8 = text;
     if (n_chunks > 1) {
         const buf = try a.alloc(u8, text.len * n_chunks);
         for (0..n_chunks) |k| @memcpy(buf[k * text.len ..][0..text.len], text);
         body_text = buf;
     }
-    const body = request.Body{ .text = body_text, .seed = seed, .steps = steps, .cfg = cfg_scale, .rate = rate, .voice_source = .none };
+    const body = request.Body{ .text = body_text, .seed = seed, .steps = b_steps, .cfg = @floatCast(b_cfg), .rate = b_rate, .voice_source = b_voice, .duration = want_dur };
 
     // 2 warm-ups, then 5 runs; the row reported is the median-wall run
     const Run = struct { wall: f64, stages: Stages, samples: usize, bill: engine.Bill, cache: usize, active: usize, chunk_end_active: usize, peak: usize, peak_stage: []const u8 };
@@ -423,34 +442,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const median = mid.wall;
     const max = runs_seen[order[4]].wall;
 
-    // the recorded request with its recorded states: the plan span without the encoder
-    var timing_only: f64 = -1;
-    if (n_chunks == 1 and n_units == units.len) {
-        var c1 = chunks[0];
-        c1.states = state_buf;
-        var out: std.ArrayList(f32) = .empty;
-        defer out.deinit(a);
-        var k: usize = 0;
-        while (k < 3) : (k += 1) {
-            var rg = ops.Graph.init(a, s);
-            defer rg.deinit();
-            var ctx = Ctx{ .io = io, .last = nowMs(io) };
-            ctx.stages = .{};
-            _ = try eng.render(&rg, body, &.{c1}, .{}, null, .{ .ctx = &ctx, .on = Ctx.on }, &out);
-            timing_only = ctx.stages.plan;
-            out.clearRetainingCapacity();
-        }
-    }
-
     const audio = @as(f64, @floatFromInt(samples)) / 16000.0;
     const attributed = stages.plan + stages.score + stages.uncond + stages.flow + stages.decode + stages.assemble;
     const residual = median * 1000.0 - attributed;
     const rss = std.posix.getrusage(std.posix.rusage.SELF).maxrss;
-    std.debug.print("RESULT {{\"length\":\"{s}\",\"chunks\":{d},\"units\":{d},\"audio_s\":{d:.3},\"median_ms\":{d:.1},\"max_ms\":{d:.1},\"rtf\":{d:.2},\"peak_stage\":\"{s}\",\"timing_only_ms\":{d:.1},\"stages_ms\":{{\"plan\":{d:.1},\"score\":{d:.1},\"uncond\":{d:.1},\"flow\":{d:.1},\"decode\":{d:.1},\"assemble\":{d:.1},\"residual\":{d:.1}}},\"mlx_peak\":{d},\"mlx_cache_after\":{d},\"mlx_active_after\":{d},\"mlx_active_chunk_end\":{d},\"code_points\":{d},\"rss_peak\":{d},\"load_ms\":{d:.1},\"init_ms\":{d:.1},\"bill\":{{\"prompt_rows\":{d},\"unit_rows\":{d},\"conditions\":{d},\"latent\":{d},\"flow_constants\":{d},\"decode\":{d},\"assembly\":{d},\"total\":{d}}}}}\n", .{
-        which,               n_chunks,    n_units,       audio,            median * 1000,  max * 1000,       if (max > 0) audio / max else 0,
-        peak_stage,          timing_only, stages.plan,   stages.score,     stages.uncond,  stages.flow,      stages.decode,
-        stages.assemble,     residual,    mlx_peak,      cache_after,      active_after,   active_chunk_end, code_points,
-        rss,                 load_ms,     init_ms,       bill.prompt_rows, bill.unit_rows, bill.conditions,  bill.latent,
-        bill.flow_constants, bill.decode, bill.assembly, bill.total,
+    std.debug.print("RESULT {{\"length\":\"{s}\",\"chunks\":{d},\"audio_s\":{d:.3},\"median_ms\":{d:.1},\"max_ms\":{d:.1},\"rtf\":{d:.2},\"peak_stage\":\"{s}\",\"body\":{{\"steps\":{d},\"cfg\":{d:.2},\"rate\":{d:.2},\"voice\":\"{s}\",\"duration\":{d:.2}}},\"stages_ms\":{{\"plan\":{d:.1},\"score\":{d:.1},\"uncond\":{d:.1},\"flow\":{d:.1},\"decode\":{d:.1},\"assemble\":{d:.1},\"residual\":{d:.1}}},\"mlx_peak\":{d},\"mlx_active_after\":{d},\"mlx_active_chunk_end\":{d},\"mlx_peak_cache\":{d},\"rss_peak\":{d},\"bill\":{{\"decode\":{d},\"total\":{d}}}}}\n", .{
+        which,       n_chunks,     audio,         median * 1000,    max * 1000,        if (max > 0) audio / max else 0,
+        peak_stage,  b_steps,      b_cfg,         b_rate,           @tagName(b_voice), want_dur orelse 0,
+        stages.plan, stages.score, stages.uncond, stages.flow,      stages.decode,     stages.assemble,
+        residual,    mlx_peak,     active_after,  active_chunk_end, cache_after,       rss,
+        bill.decode, bill.total,
     });
 }

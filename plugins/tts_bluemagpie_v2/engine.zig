@@ -787,24 +787,50 @@ pub const Engine = struct {
         const frames: usize = @intCast(sh[1]);
         const vm = if (cfg) try g.concat(&.{ valid, valid }, 0) else valid;
         const batch: usize = if (cfg) 2 * b else b;
+        // One Euler step at a time: the step's tensors live in a child scope, its result is materialised before that
+        // scope ends, and the previous latent is released once nothing needs it. MLX is lazy, so without the eval all
+        // eight steps' intermediates would stay alive until the chunk is: the chunk's peak was the whole trajectory's.
         var z = z0;
+        var owned = false;
         for (rows, 0..) |row, kk| {
             if (progress.left(progress.ctx)) return error.ClientLeft;
-            const at = @as(f32, @floatFromInt(kk)) / @as(f32, @floatFromInt(rows.len));
-            const time = try g.full(&[_]c_int{@intCast(batch)}, try g.scalar(at, .float32), .float32);
-            const v = if (cfg) blk: {
-                const out = try flow.velocity(&self.flow, g, try g.concat(&.{ z, z }, 0), time, consts, vm);
-                const lo = try g.sliceAxis(out, 0, 0, @intCast(b));
-                const hi = try g.sliceAxis(out, 0, @intCast(b), @intCast(2 * b));
-                break :blk switch (row) {
-                    .uniform => |s| try g.add(hi, try g.mul(try g.scalarLike(hi, s), try g.sub(lo, hi))),
-                    .frames => |w| try g.add(hi, try g.mul(try g.fromSlice(f32, w, &[_]c_int{ 1, @intCast(frames), 1 }), try g.sub(lo, hi))),
-                };
-            } else try flow.velocity(&self.flow, g, z, time, consts, valid);
-            const step = try g.div(v, try g.scalarLike(v, @as(f32, @floatFromInt(rows.len))));
-            z = try g.mul(try g.add(z, step), try g.expandDims(valid, -1));
+            var sc = g.scope();
+            const next = self.flowStep(&sc, z, consts, valid, vm, b, frames, row, kk, rows.len, cfg, batch) catch |err| {
+                sc.deinit();
+                return err;
+            };
+            const r = g.keep(next) catch |err| {
+                sc.deinit();
+                return err;
+            };
+            mlx.check(mlx.mlx_array_eval(r)) catch |err| {
+                sc.deinit();
+                return err;
+            };
+            sc.deinit();
+            if (owned) g.drop(z);
+            z = r;
+            owned = true;
         }
         return z;
+    }
+
+    /// One Euler step of `fast_flow.sample` (`renderer-v5/fast_flow.py:58-86`) on `g`: the guided velocity and the
+    /// latent it advances to. `g` is the step's own scope, so everything but the returned latent dies with it.
+    fn flowStep(self: *Engine, g: *ops.Graph, z: Array, consts: flow.Constants, valid: Array, vm: Array, b: usize, frames: usize, row: flow.Row, kk: usize, steps: usize, cfg: bool, batch: usize) Error!Array {
+        const at = @as(f32, @floatFromInt(kk)) / @as(f32, @floatFromInt(steps));
+        const time = try g.full(&[_]c_int{@intCast(batch)}, try g.scalar(at, .float32), .float32);
+        const v = if (cfg) blk: {
+            const out = try flow.velocity(&self.flow, g, try g.concat(&.{ z, z }, 0), time, consts, vm);
+            const lo = try g.sliceAxis(out, 0, 0, @intCast(b));
+            const hi = try g.sliceAxis(out, 0, @intCast(b), @intCast(2 * b));
+            break :blk switch (row) {
+                .uniform => |s| try g.add(hi, try g.mul(try g.scalarLike(hi, s), try g.sub(lo, hi))),
+                .frames => |w| try g.add(hi, try g.mul(try g.fromSlice(f32, w, &[_]c_int{ 1, @intCast(frames), 1 }), try g.sub(lo, hi))),
+            };
+        } else try flow.velocity(&self.flow, g, z, time, consts, valid);
+        const step = try g.div(v, try g.scalarLike(v, @as(f32, @floatFromInt(steps))));
+        return g.mul(try g.add(z, step), try g.expandDims(valid, -1));
     }
 
     fn billFor(self: *Engine, l: usize, u: usize, t: usize, samples: usize) Bill {
