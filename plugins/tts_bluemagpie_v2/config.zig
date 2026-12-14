@@ -31,6 +31,7 @@ comptime {
     _ = @import("tokens.zig");
     _ = @import("engine_plan.zig");
     _ = @import("mandarin.zig");
+    _ = @import("g2p_zh.zig");
 }
 
 pub const sample_rate = 16000;
