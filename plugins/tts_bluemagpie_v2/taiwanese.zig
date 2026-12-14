@@ -1251,7 +1251,9 @@ const Builder = struct {
                 const zh = self.zhReading(key);
                 const r: ?[]const u8 = zh orelse self.front.han2tl.get(key);
                 const reading = r orelse continue;
-                if (m > 1 and zh == null and self.guardBlocks(chars, i, m)) continue;
+                // `tl_front.py:48`: a stretch that is itself a word of the word list is never blocked by a word
+                // that starts inside it (`茶杯` + `仔` must not hide the word `茶杯`).
+                if (m > 1 and zh == null and !self.front.words.has(key) and self.guardBlocks(chars, i, m)) continue;
                 if (zh != null) {
                     try self.zh_spans.append(self.a, .{ chars[i], chars[i + m - 1] + 1 });
                 }
@@ -1827,7 +1829,8 @@ test "tts_bluemagpie_v2 taiwanese: phones against the reference on every enumera
         }
     }
     try testing.expectEqual(@as(usize, 0), bad);
-    try testing.expectEqual(@as(usize, 42352), cases.len);
+    // The enumeration's own count; the real bundle's fixture appends its recorded syllable inventory on top.
+    try testing.expect(cases.len >= 42352);
 }
 
 fn spansOf(v: std.json.Value) ![]Span {
@@ -1904,8 +1907,16 @@ test "tts_bluemagpie_v2 taiwanese: the front end against the reference on the te
         };
         defer res.deinit();
         run_cases += 1;
+        if (want_groups.len != res.groups.len)
+            std.debug.print("taiwanese front end: {s}: {d} groups, want {d}\n", .{ text, res.groups.len, want_groups.len });
         try testing.expectEqual(want_groups.len, res.groups.len);
         for (want_groups, res.groups, 0..) |wg, rg, gi| {
+            if (wg.a != rg.a or wg.b != rg.b or wg.syl.len != rg.syl.len) {
+                std.debug.print("taiwanese front end: {s}: group {d}: span {d}..{d} {d} syllables, want {d}..{d} {d}\n", .{
+                    text, gi, rg.a, rg.b, rg.syl.len, wg.a, wg.b, wg.syl.len,
+                });
+                return error.TestUnexpectedResult;
+            }
             try testing.expectEqual(wg.a, rg.a);
             try testing.expectEqual(wg.b, rg.b);
             try testing.expectEqual(wg.syl.len, rg.syl.len);
@@ -2003,7 +2014,7 @@ test "tts_bluemagpie_v2 taiwanese: the place table is built from the dictionary'
         defer f.close(io);
         var rb: [1 << 16]u8 = undefined;
         var rs = f.reader(io, &rb);
-        const body = try rs.interface.allocRemaining(a, .limited(1 << 20));
+        const body = try rs.interface.allocRemaining(a, .limited(16 << 20));
         defer a.free(body);
         std.crypto.hash.sha2.Sha256.hash(body, &sha, .{});
     }

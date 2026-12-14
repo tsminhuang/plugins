@@ -9,7 +9,9 @@ Sources, all read the way the reference reads them:
   field skipped, each phone's digit dropped except a primary-stress `1` (`english.py:25-30`, `english_stress.py:34-38`).
 * `tables/extra.dict`: the same line shape (`english_g2p.py:54-58`).
 * `tables/g2p_words.json` then `tables/g2p_words_compound.json`: `{word: [[phones], ...]}`, merged as `Reader` merges
-  them — the first table's key wins — under `key()` (lowercased, `[a-z']` only, 40 characters; `english_g2p.py:59-61`).
+  them — within the first table the file's last spelling of a `key()` wins (`english_g2p.py:59` builds it with a
+  dict comprehension), and the second table only fills keys the first lacks (`:60-61`) — under `key()` (lowercased,
+  `[a-z']` only, 40 characters).
 * `tables/g2p_lexicon.json`: `{word: [phones]}` (`english_g2p.py:62`).
 * `tables/en_common.json`: `{word: count}` (`english_g2p.py:63`).
 
@@ -47,7 +49,9 @@ def phones(p, where):
     out = bytearray()
     for x in p:
         stress = x.endswith('1')
-        base = x[:-1] if stress else ''.join(c for c in x if not c.isdigit())
+        if not stress and x[-1:].isdigit() and x[-1] not in '02':
+            raise SystemExit(f'{where}: phone {x!r} carries a stress digit other than 0, 1 or 2')
+        base = x[:-1] if x[-1:].isdigit() else x
         if base not in CODE:
             raise SystemExit(f'{where}: phone {x!r} is not one of the 39 ARPAbet symbols')
         out.append(CODE[base] | (0x80 if stress else 0))
@@ -90,10 +94,10 @@ def build(bundle, cmudict):
     cmu = dict_entries(cmudict, str(cmudict))
     extra = dict_entries(bundle / 'tables/extra.dict', 'extra.dict')
     table = {}
-    for name in ('g2p_words.json', 'g2p_words_compound.json'):
+    for name, overwrite in (('g2p_words.json', True), ('g2p_words_compound.json', False)):
         for w, alts in json.loads((bundle / 'tables' / name).read_text()).items():
             k = key(w)
-            if k not in table:
+            if overwrite or k not in table:
                 table[k] = [phones(a, f'{name}:{w}') for a in alts]
     # `Reader` looks these two up by `key(word)` but stores the file's own keys (`english_g2p.py:55-58,62-63`): a
     # table written with another spelling is simply never found, as in the reference. The n-best tables are keyed
@@ -120,10 +124,8 @@ def build(bundle, cmudict):
     out = b'BENG' + struct.pack('<II', 1, len(sections))
     out += b''.join(struct.pack('<II', o, n) for o, n in offs)
     out += b''.join(sections)
-    sources = {
-        str(cmudict): hashlib.sha256(cmudict.read_bytes()).hexdigest(),
-        **{str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((bundle / 'tables').iterdir())},
-    }
+    sources = [cmudict, *(bundle / 'tables' / n for n in
+               ('extra.dict', 'g2p_words.json', 'g2p_words_compound.json', 'g2p_lexicon.json', 'en_common.json'))]
     return out, sources, len(cmu), len(extra), len(nb), len(voted), len(common)
 
 
@@ -152,6 +154,53 @@ def case_ranges():
         print('};')
 
 
+REVISION = '7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0'
+
+
+def sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def sums_result(bundle):
+    """The bundle's own `SHA256SUMS`, re-checked file by file; one listed file differs upstream (a document)."""
+    path = bundle / 'SHA256SUMS'
+    if not path.exists():
+        raise SystemExit(f'{path} is missing; every bundle records one')
+    listed, verified, mismatched = 0, 0, {}
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        recorded, rel = line.split('  ', 1)
+        listed += 1
+        actual = sha256_file(bundle / rel)
+        if actual == recorded:
+            verified += 1
+        else:
+            mismatched[rel] = {'recorded': recorded, 'actual': actual}
+    note = None
+    if 'README.md' in mismatched:
+        note = 'README.md differs from its recorded sum upstream (a document, not a weight)'
+    return {'files': listed, 'verified': verified, 'mismatched': mismatched, 'note': note}
+
+
+def relative(bundle, path):
+    try:
+        return str(Path(path).resolve().relative_to(Path(bundle).resolve()))
+    except ValueError:
+        return str(path)
+
+
+def provenance(bundle, sources, outputs):
+    return {
+        'reference': {'repo': 'OpenFormosa/BlueMagpie-TTS-v2', 'revision': REVISION},
+        'bundle': str(bundle),
+        'sha256sums': sums_result(bundle),
+        'sources': {relative(bundle, p): {'bytes': Path(p).stat().st_size, 'sha256': sha256_file(p)}
+                    for p in sources},
+        'outputs': {p.name: {'bytes': p.stat().st_size, 'sha256': sha256_file(p)} for p in outputs},
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('out', nargs='?')
@@ -170,11 +219,12 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / 'english.bin').write_bytes(blob)
-    (out / 'SOURCES.sha256').write_text(''.join(f'{h}  {p}\n' for p, h in sources.items()))
+    doc = provenance(bundle, sources, [out / 'english.bin'])
+    (out / 'PROVENANCE.json').write_text(json.dumps(doc, indent=1, ensure_ascii=False) + '\n', encoding='utf-8')
     print(f'english.bin: {len(blob)} bytes; cmudict {n_cmu} words, extra {n_extra}, n-best {n_nb}, '
           f'voted {n_voted}, common {n_common}')
-    for p, h in sources.items():
-        print(f'  {h}  {p}')
+    for rel, h in doc['sources'].items():
+        print(f"  {h['sha256']}  {rel}")
 
 
 if __name__ == '__main__':

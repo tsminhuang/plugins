@@ -191,6 +191,10 @@ def reference(repo, bundle, out):
     for name in ('han2tl.json', 'tl_words.json'):
         (run / 'models' / name).write_text((bundle / 'tables' / name).read_text(encoding='utf-8'), encoding='utf-8')
     (run / 'data' / 'zh2tw.json').write_text((bundle / 'tables/zh2tw.json').read_text(encoding='utf-8'), encoding='utf-8')
+    for rel in ('tables/tailo_syllables.json', 'tables/tl_logdur.json'):
+        if (bundle / rel).exists():
+            target = run / ('models' if rel.endswith('tailo_syllables.json') else 'data') / Path(rel).name
+            target.write_text((bundle / rel).read_text(encoding='utf-8'), encoding='utf-8')
     sys.path.insert(0, str(run))
     import tl_front
     import tl_phones
@@ -376,36 +380,204 @@ def build_translations():
     ]
 
 
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def sample(seq, n):
+    """A deterministic at-most-`n` sample, first to last."""
+    seq = list(seq)
+    if len(seq) <= n:
+        return seq
+    step = max(1, len(seq) // n)
+    out = seq[::step]
+    return out[:n]
+
+
+def real_tables(bundle):
+    tables = {}
+    for name in ('han2tl.json', 'tl_words.json', 'zh2tw.json', 'tailo_syllables.json', 'tl_logdur.json'):
+        tables[name] = json.loads((bundle / 'tables' / name).read_text(encoding='utf-8'))
+    return tables
+
+
+def build_real_texts(tl_front, tl_phones, tl_words, ns, control, tables, regions, places):
+    """Texts the real tables decide: every stretch length of `han2tl.json` and `tl_words.json`, the characters the real
+    ODS gives a place reading, unknown characters, digits and Latin runs, `{台:...}` spans built from real readings, and
+    the real translation cache's Mandarin sentences."""
+    han2tl, words = tables['han2tl.json'], tables['tl_words.json']
+    rowmap = {**tl_phones.ROW, **tl_phones.ROW_S}
+    cases = []
+
+    def case(raw, word_spans=None, description=None):
+        parsed = control.parse(raw, latin=True)
+        text = parsed.text
+        cp_spans = [(s['a'], s['b'], s['tl']) for s in parsed.spans if s.get('tl')]
+        front = tl_front.TLFront()
+        fake = Fake(front, tl_words.Linker())
+        place, description_out = ns['place_accent'](fake, description)
+        fake.tl_place = place
+        groups, unknown = front(text, cp_spans, word_spans)
+        if place:
+            groups = ns['place_readings'](fake, text, groups, [(a, b) for a, b, _ in cp_spans])
+        rec = {
+            'text': text,
+            'spans': [[byte_off(text, a), byte_off(text, b), tl] for a, b, tl in cp_spans],
+            'words': [[byte_off(text, a), byte_off(text, b)] for a, b in (word_spans or ())],
+            'description': description,
+            'groups': [[byte_off(text, a), byte_off(text, b), syl] for a, b, syl in groups],
+            'unknown': list(unknown),
+            'place': place,
+            'description_out': description_out,
+        }
+        if not groups:
+            rec['error'] = 'no_reading'
+            cases.append(rec)
+            return
+        links = ns['tl_links'](fake, text, groups, cp_spans)
+        rec['links'] = links
+        rec['rows'] = [[[rowmap[s] for s in tl_phones.symbols_of(x, l)]
+                        for x, l in zip(syl, lk)] for (a, b, syl), lk in zip(groups, links)]
+        cases.append(rec)
+
+    lengths = sorted({len(k) for k in han2tl})
+    for length in lengths:
+        keys = [k for k in han2tl if len(k) == length]
+        for k in sample(keys, 40):
+            case(k)
+        for k in sample(keys, 10):
+            case(k + k)
+    wlens = sorted({len(k) for k in words})
+    for length in wlens:
+        for k in sample([k for k in words if len(k) == length], 30):
+            case(k)
+            case('伊' + k + '。')
+    # Every reading kind the table has: numbered, multi-syllable, tone 1..9; a marked span over the same stretches.
+    for k in sample(sorted(han2tl), 60):
+        reading = han2tl[k]
+        if ' ' in reading:
+            case('[' + k + ']{台:' + reading.replace(' ', '-') + '}')
+            case('[' + k + ']{台:' + reading + '}')
+    for k in sample(sorted(han2tl), 20):
+        case('[' + k + ']{台:' + han2tl[k].replace(' ', '-') + '-a1}')
+    # The real ODS's place readings, read and described.
+    region_chars = sorted(regions)
+    for place in places:
+        for k in sample(region_chars, 8):
+            case(k, description=place + '腔')
+        case(''.join(sample(region_chars, 12)), description=place + '腔')
+    # Characters no reading table has, digits and Latin runs beside real words.
+    known_chars = {c for k in han2tl for c in k}
+    unknown_chars = []
+    cp = 0x4E00
+    while len(unknown_chars) < 4 and cp < 0x9FFF:
+        if chr(cp) not in known_chars:
+            unknown_chars.append(chr(cp))
+        cp += 1
+    for u in unknown_chars:
+        case(u)
+        case(sample(sorted(han2tl), 1)[0] + u)
+    case(''.join(unknown_chars))
+    for k in sample(sorted(words), 20):
+        case(k + '3', word_spans=None)
+        case('ABC' + k)
+    for entry in tables['zh2tw.json']:
+        case(entry)
+    # Tâi-lô input: the real syllable inventory, written and hyphen-joined.
+    tailo = sorted(tables['tailo_syllables.json'])
+    for k in sample(tailo, 20):
+        case(k)
+        case('-'.join(sample(tailo, 3)))
+    return cases
+
+
+def check_pack(pack, bundle):
+    prov = json.loads((pack / 'PROVENANCE.json').read_text(encoding='utf-8'))
+    if prov['reference']['revision'] != '7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0':
+        raise SystemExit(f"{pack}: sidecar revision {prov['reference']['revision']} is not the bundle's")
+    for rel, info in prov['sources'].items():
+        got = sha256(bundle / rel)
+        if got != info['sha256']:
+            raise SystemExit(f'{pack}: source {rel} is {got}, the sidecar records {info["sha256"]}')
+    for name, info in prov['outputs'].items():
+        got = sha256(pack / name)
+        if got != info['sha256']:
+            raise SystemExit(f'{pack}: {name} is {got}, the sidecar records {info["sha256"]}')
+    if sha256(pack / 'kautian.ods') != sha256(bundle / 'tables/kautian.ods'):
+        raise SystemExit(f"{pack}: kautian.ods is not the bundle's file")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--out', type=Path, default=Path('/tmp/bm/v2/fx/taiwanese'))
     ap.add_argument('--repo', type=Path, default=Path('~/tmp/bluemagpie-v2/repo').expanduser())
-    ap.add_argument('--bundle', type=Path, default=Path('/tmp/bm/v2/fe-bundle-taiwanese'))
+    ap.add_argument('--bundle', type=Path, default=None, help='the real bundle: generate from it')
+    ap.add_argument('--pack', type=Path, default=None, help="the pack's taiwanese/ directory, checked against the bundle")
     a = ap.parse_args()
+    real = a.bundle is not None
+    if real and a.pack is None:
+        raise SystemExit('--bundle needs --pack')
+    bundle = a.bundle.resolve() if real else Path('/tmp/bm/v2/fe-bundle-taiwanese')
     a.out.mkdir(parents=True, exist_ok=True)
-    write_bundle(a.bundle)
-    tl_front, tl_phones, tl_words, ns, control = reference(a.repo, a.bundle, a.out)
+    if not real:
+        write_bundle(bundle)
+    else:
+        check_pack(a.pack.resolve(), bundle)
+    tl_front, tl_phones, tl_words, ns, control = reference(a.repo, bundle, a.out)
     run = a.out / 'ref' / 'nan'
     sys.path.insert(0, str(run))
     import accent_region  # the reference's builder, from the copy `reference` made
     accents_path = run / 'models' / 'accent_regions.json'
-    n_chars, n_rows, n_bad = accent_region.build(a.bundle / 'tables/kautian.ods', accents_path)
+    n_chars, n_rows, n_bad = accent_region.build(bundle / 'tables/kautian.ods', accents_path)
     accents = json.loads(accents_path.read_text(encoding='utf-8'))
-    good = (a.bundle / 'tables/kautian.ods').read_bytes()
-    xml = content_xml([('其他的表', [row(cell('字'), cell('八'), cell('pueh4'))]), ('語音差異', GOOD_ROWS)])
+    good = (bundle / 'tables/kautian.ods').read_bytes()
+    xml = zipfile.ZipFile(io.BytesIO(good)).read('content.xml')
     bases, phones_cases = build_phones(tl_phones)
-    texts = build_texts(tl_front, tl_phones, tl_words, ns, control)
-    assets = {}
-    for p in (a.bundle / 'tables/han2tl.json', a.bundle / 'tables/tl_words.json', a.bundle / 'tables/zh2tw.json',
-              a.bundle / 'tables/kautian.ods'):
-        assets[str(p.relative_to(a.bundle))] = hashlib.sha256(p.read_bytes()).hexdigest()
+    if real:
+        tables = real_tables(bundle)
+        texts = build_real_texts(tl_front, tl_phones, tl_words, ns, control, tables, accents, PLACES)
+        translations = [{'text': k, 'out': v} for k, v in tables['zh2tw.json'].items()]
+        # A miss is a Mandarin sentence the cache does not have, in whole or in its joined parts, and with none of the
+        # characters a Taiwanese-only sentence keeps (`taiwanese.zig translate` passes those through).
+        tw_only = set('毋袂佇咧矣閣攏啥遮遐佮欲予阮恁逐蹛个濟媠𪜶𣍐囡')
+        for candidate in ('天氣真好。', '今天星期一。', '我喜歡吃蘋果。', '他昨天沒有來。', '明天會更好。', '這個問題很重要。'):
+            parts = [candidate] + ([candidate] if candidate[-1] in '。！？!?' else [])
+            if candidate in tables['zh2tw.json'] or any(p in tables['zh2tw.json'] for p in parts):
+                continue
+            if any(c in tw_only for c in candidate):
+                continue
+            translations.append({'text': candidate, 'miss': True})
+        if not any(t.get('miss') for t in translations):
+            raise SystemExit('the real cache leaves no miss for the fixture')
+        sources = ('tables/han2tl.json', 'tables/tl_words.json', 'tables/zh2tw.json', 'tables/kautian.ods',
+                   'tables/tailo_syllables.json', 'tables/tl_logdur.json')
+        assets = {rel: sha256(bundle / rel) for rel in sources}
+        assets_note = f'the real bundle at {bundle}'
+        # The real syllable inventory, joined and unjoined, beside the code's own enumeration. The inventory's keys
+        # carry no tone (`tailo_text.inventory()`), and the reference's `tone_of` returns '' for a missing tone (''
+        # is a substring of TONES), a symbol its own ROW lacks; a text's syllable always has one (`tailo_text.py:26`),
+        # so the citation tone 1 is written.
+        for syl in sorted(tables['tailo_syllables.json']):
+            for joined in (False, True):
+                sym = tl_phones.symbols_of(syl + '1', joined)
+                if sym is None:
+                    continue
+                phones_cases.append([syl + '1', 1 if joined else 0, ' '.join(sym), ' '.join(({**tl_phones.ROW, **tl_phones.ROW_S})[s] for s in sym)])
+    else:
+        texts = build_texts(tl_front, tl_phones, tl_words, ns, control)
+        translations = build_translations()
+        assets = {}
+        for p in (bundle / 'tables/han2tl.json', bundle / 'tables/tl_words.json', bundle / 'tables/zh2tw.json',
+                  bundle / 'tables/kautian.ods'):
+            assets[str(p.relative_to(bundle))] = sha256(p)
+        assets_note = 'the scratch bundle this script wrote'
     out = {
         'reference': f'OpenFormosa/BlueMagpie-TTS-v2 {REV}',
         'assets': assets,
-        'assets_note': 'the scratch bundle this script wrote; the real bundle tables still have to be compared with them',
+        'assets_note': assets_note,
         'phones': phones_cases,
         'texts': texts,
-        'translations': build_translations(),
+        'translations': translations,
         'ods': {
             'sha256': hashlib.sha256(good).hexdigest(),
             'regions': accents,
@@ -415,8 +587,8 @@ def main():
     path = a.out / 'taiwanese.json'
     path.write_text(json.dumps(out, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     print(f'{path}: {len(bases)} syllables ({len(phones_cases)} phone cases), {len(texts)} texts, '
-          f'{len(out["translations"])} translations, {n_chars} characters by place ({n_rows} rows, {n_bad} unreadable '
-          f'cells) from the scratch ODS, {path.stat().st_size} bytes')
+          f'{len(translations)} translations, {n_chars} characters by place ({n_rows} rows, {n_bad} unreadable '
+          f'cells) from the {"real" if real else "scratch"} ODS, {path.stat().st_size} bytes')
 
 
 if __name__ == '__main__':

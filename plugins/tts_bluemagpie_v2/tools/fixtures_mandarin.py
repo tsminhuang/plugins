@@ -22,6 +22,7 @@ its spelling fallback are wrapped so every call the port makes is replayed from 
     PYTHONPATH=/tmp/bm/v2/py-mandarin (dragonmapper, hanziconv, pynini, spacy-pkuseg installed there)
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -372,8 +373,267 @@ def split_digits(text, a, b):
     return out
 
 
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def stride(seq, n):
+    seq = list(seq)
+    if len(seq) <= n:
+        return seq
+    return seq[::max(1, len(seq) // n)][:n]
+
+
+def read_dictionary_words(path):
+    """The reference's dictionary (`mfa_frontend.py:138-143`): word -> its pronunciation rows."""
+    words = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        f = line.split("\t")
+        if len(f) != 6:
+            raise SystemExit(f"{path}: a line has {len(f)} fields, not 6")
+        words.setdefault(f[0], []).append(f[-1].split())
+    return words
+
+
+def hanziconv_pairs():
+    from hanziconv.charmap import simplified_charmap, traditional_charmap
+    pairs, seen = [], set()
+    for tc, sc in zip(traditional_charmap, simplified_charmap):
+        if ord(tc) not in seen:
+            seen.add(ord(tc))
+            pairs.append([ord(tc), ord(sc)])
+    pairs.sort()
+    return pairs
+
+
+def check_pack(pack, bundle):
+    prov = json.loads((pack / "PROVENANCE.json").read_text(encoding="utf-8"))
+    if prov["reference"]["revision"] != "7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0":
+        raise SystemExit(f"{pack}: sidecar revision {prov['reference']['revision']} is not the bundle's")
+    for rel, info in prov["sources"].items():
+        got = sha256(bundle / rel)
+        if got != info["sha256"]:
+            raise SystemExit(f"{pack}: source {rel} is {got}, the sidecar records {info['sha256']}")
+    for name, info in prov["outputs"].items():
+        got = sha256(pack / name)
+        if got != info["sha256"]:
+            raise SystemExit(f"{pack}: {name} is {got}, the sidecar records {info['sha256']}")
+
+
+def real_corpus(bundle, repo, cs):
+    """The reference's own Taiwanese-Mandarin text (`eval/zh_tw_300.txt`, `eval/cs_100.txt`) plus cases the real
+    tables decide: memo-only words, the statistics' multi-reading words, the dictionary's polyphonic words, the G2P
+    fallback's words, and every override reading kind."""
+    cases = []
+    corpus_files = []
+    for rel in ("eval/zh_tw_300.txt", "eval/cs_100.txt"):
+        path = repo / rel
+        lines = [x.strip() for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+        corpus_files.append((rel, len(lines)))
+        for line in lines:
+            cases.append({"text": line, "overrides": [], "corpus": True})
+
+    dictionary = read_dictionary_words(bundle / "third_party/mfa_mandarin/dictionary/mandarin_taiwan_mfa.dict")
+    memo = json.loads((bundle / "tables/pronunciation_memo.json").read_text(encoding="utf-8"))["words"]
+    stats = json.loads((bundle / "tables/pron_stats.json").read_text(encoding="utf-8"))["words"]
+
+    def add(text, overrides=()):
+        cases.append({"text": text, "overrides": [list(x) for x in overrides], "corpus": False})
+
+    han_memo = re.compile(r"[\u3400-\u9fff]{1,4}")
+    for w in stride(sorted(w for w in memo if w not in dictionary and han_memo.fullmatch(w)), 30):
+        add(w)
+    for w in stride(sorted(w for w in memo if w in dictionary), 10):
+        add(w)
+    han = re.compile(r"[\u3400-\u9fff]{1,4}")
+    for w in stride(sorted(w for w, v in stats.items() if len(v) >= 2 and han.fullmatch(w)), 40):
+        add(w)
+    han_word = re.compile(r"[\u3400-\u9fff]{1,4}")
+    for w in stride(sorted(w for w, v in dictionary.items() if len(v) >= 3 and han_word.fullmatch(w)), 20):
+        add(w)
+    g2p_words = sorted(w for w in stats if w not in dictionary and w not in memo and re.fullmatch(r"[\u3400-\u9fff]{1,3}", w))
+    for w in stride(g2p_words, 25):
+        add(w)
+
+    # The override readings: numbered, accented, zhuyin, the neutral tone, v/u:, a length mismatch, a digit run and a
+    # Latin word; the numbered syllables cover the real syllable vote's own entries.
+    from dragonmapper import transcriptions as T
+    from dragonmapper.hanzi import to_pinyin
+    singles = stride(sorted(w for w in stats if len(w) == 1 and re.fullmatch(r"[\u3400-\u9fff]", w)), 25)
+    for ch in singles:
+        numbered = T.accented_to_numbered(to_pinyin(ch).lower())
+        if re.fullmatch(r"[a-zü]+[1-5]?", numbered):
+            add(ch, [(0, 1, [numbered])])
+            try:
+                add(ch, [(0, 1, [T.pinyin_to_zhuyin(numbered)])])
+            except Exception:
+                pass
+    add("行", [(0, 1, ["ㄒㄧㄥˊ"])])
+    add("了", [(0, 1, ["le0"])])
+    add("女", [(0, 1, ["nv3"])])
+    add("綠", [(0, 1, ["lu:4"])])
+    add("一二三", [(0, 3, ["yi1"])])
+    add("123", [(0, 3, ["yi1", "er4", "san1"])])
+    add("abc", [(0, 3, ["a1", "bi4", "si4"])])
+    for lit in ("0", "10", "100", "1000", "10000", "100000000", "0123", "第3名", "20歲"):
+        add(lit)
+    return cases, corpus_files
+
+
+def record_real_cases(fe, rec, tokens, cases):
+    out_cases, raises = [], []
+    for case in cases:
+        text, overrides = case["text"], [tuple(x) for x in case["overrides"]]
+        rec.reset()
+        tokens.calls = []
+        want = [text[a:b] for a, b in stretches_of(text, overrides)]
+        got = []
+        try:
+            o = fe(text, overrides, align=True)
+            got = [seg for seg, _ in tokens.calls]
+            if got != want:
+                raise SystemExit(f"stretch order differs for {text!r}: {got} != {want}")
+            words = []
+            for w in o["words"]:
+                a, b = w["span"]
+                kind = ("integer" if w["word"] is None else "forced" if w.get("forced")
+                        else "english" if w.get("lang") == "en" else "ordinary")
+                cand = w.get("candidates")
+                chosen = None
+                if kind in ("ordinary", "integer"):
+                    chosen = next((i for i, c in enumerate(cand) if c == w["phones"]), None)
+                    if chosen is None:
+                        raise SystemExit(f"chosen phones not among candidates for {text!r} {w}")
+                words.append({"span": [utf8_len(text, a), utf8_len(text, b)], "kind": kind,
+                              "word": w.get("word"), "phones": w["phones"],
+                              "candidates": cand, "chosen": chosen,
+                              "n_candidates": w["n_candidates"], "lang": w.get("lang"), "how": w.get("how")})
+            out_cases.append({
+                "text": text,
+                "corpus": case.get("corpus", False),
+                "overrides": [{"a": a, "b": b, "span": [utf8_len(text, a), utf8_len(text, b)], "syllables": s}
+                              for a, b, s in overrides],
+                "tokens": [group for _, group in tokens.calls],
+                "g2p": rec.g2p, "g2p_error": rec.g2p_error, "pinyin": rec.pinyin,
+                "pinyin_error": rec.pinyin_error, "english": rec.english, "spell": rec.spell,
+                "expected": {"words": words, "lm_text": o["lm_text"]},
+            })
+        except SystemExit:
+            raise
+        except Exception as exc:
+            raises.append({"text": text, "corpus": case.get("corpus", False),
+                           "overrides": [{"span": [utf8_len(text, a), utf8_len(text, b)], "syllables": s}
+                                          for a, b, s in overrides],
+                           "error": type(exc).__name__ + ": " + str(exc)[:300],
+                           "tokens": [group for _, group in tokens.calls],
+                           "g2p": rec.g2p, "g2p_error": rec.g2p_error, "pinyin": rec.pinyin,
+                           "pinyin_error": rec.pinyin_error, "english": rec.english, "spell": rec.spell})
+            continue
+    return out_cases, raises
+
+
+def real_main(a):
+    if digest(CMUDICT) != CMUDICT_SHA:
+        raise SystemExit(f"{CMUDICT}: sha256 {digest(CMUDICT)} is not the pinned public CMUdict")
+    bundle = a.bundle.resolve()
+    check_pack(a.pack.resolve(), bundle)
+    os.environ["AF_BUNDLE"] = str(bundle)
+    os.environ["AF_TEXT_LM"] = str(NATIVE)
+    os.environ.pop("NO_LM_SUBST", None)
+    sys.path.insert(0, str(REF / "renderer-v5"))
+    sys.path.insert(0, str(REF / "renderer-v6"))
+    import mfa_frontend
+    import frontend
+    import frontend_cs
+    make_english_lexicon(CMUDICT)
+
+    cs = frontend_cs.CSFrontend(spell_unknown=True)
+    pkuseg_obj = cs.f.tokenizer.tokenizer
+    rec = Recorder()
+    tokens = rec.wrap(cs, cs, None, pkuseg_obj)
+    cases, corpus_files = real_corpus(bundle, REF, cs)
+    print(f"[fixtures] {len(cases)} cases from {corpus_files} and the real tables")
+    out_cases, raises = record_real_cases(cs, rec, tokens, cases)
+
+    english_map, spell_map = {}, {}
+    for c in out_cases + raises:
+        for w, v in c["english"].items():
+            if w in english_map and english_map[w] != v:
+                raise SystemExit(f"nondeterministic lexicon answer for {w!r}")
+            english_map[w] = v
+        for w, v in c["spell"].items():
+            spell_map[w] = v[0]
+    pairs = hanziconv_pairs()
+    pack_pairs = json.loads((a.pack.resolve() / "simplify.json").read_text(encoding="utf-8"))
+    if pack_pairs != pairs:
+        raise SystemExit("the pack's simplify.json is not hanziconv's map")
+
+    # The path each corpus word took, and the refusals' names.
+    dictionary = read_dictionary_words(bundle / "third_party/mfa_mandarin/dictionary/mandarin_taiwan_mfa.dict")
+    memo = json.loads((bundle / "tables/pronunciation_memo.json").read_text(encoding="utf-8"))["words"]
+    counts = {"dictionary": 0, "memo": 0, "g2p": 0, "integer": 0, "english": 0, "forced": 0}
+    refused = {}
+    for c in out_cases:
+        if not c["corpus"]:
+            continue
+        for w in c["expected"]["words"]:
+            kind = w["kind"]
+            if kind == "ordinary":
+                word = w["word"]
+                counts["dictionary" if word in dictionary else "memo" if word in memo else "g2p"] += 1
+            else:
+                counts[kind] += 1
+    for r in raises:
+        if r["corpus"]:
+            refused[r["error"].split(":")[0]] = refused.get(r["error"].split(":")[0], 0) + 1
+    sources = {
+        "dictionary": {"origin": "the bundle's MFA dictionary (CC BY 4.0)", "sha256": sha256(bundle / "third_party/mfa_mandarin/dictionary/mandarin_taiwan_mfa.dict")},
+        "inventory": {"sha256": sha256(bundle / "third_party/mfa_mandarin/acoustic/meta.json")},
+        "memo": {"sha256": sha256(bundle / "tables/pronunciation_memo.json")},
+        "stats": {"sha256": sha256(bundle / "tables/pron_stats.json")},
+        "pins": {"sha256": sha256(bundle / "tables/mfa_asset_pins.json")},
+        "cmudict": {"url": CMUDICT_URL, "sha256": CMUDICT_SHA},
+        "tokenizer": {"sha256": TOKENIZER_SHA}, "template": {"sha256": TEMPLATE_SHA},
+    }
+    doc = {
+        "reference": {"commit": REF_REV, "python": sys.version.split()[0],
+                      "unicodedata": unicodedata.unidata_version,
+                      "frontend_revision": mfa_frontend.FRONTEND_REVISION},
+        "real": True,
+        "corpus": [{"file": name, "sentences": n} for name, n in corpus_files],
+        "path_counts": counts,
+        "refusals": refused,
+        "sources": sources,
+        "simplify": pairs,
+        "english": {"phones": english_map, "spell": spell_map},
+        "cases": out_cases,
+        "raises": raises,
+    }
+    out_dir = Path(a.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "mandarin.json"
+    path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    print(f"[fixtures] {len(out_cases)} cases, {len(raises)} raises, {len(english_map)} english words, "
+          f"{len(spell_map)} spelled; {len(pairs)} simplify pairs -> {path}")
+    print(f"[fixtures] corpus words by path: {counts}")
+    print(f"[fixtures] corpus refusals by name: {refused}")
+    for r in raises:
+        print("  raise:", r["error"], "|", r["text"][:40])
+
+
 def main():
-    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/bm/v2/fx/mandarin")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("out", nargs="?", default="/tmp/bm/v2/fx/mandarin")
+    ap.add_argument("--out", dest="out_opt", default=None)
+    ap.add_argument("--bundle", type=Path, default=None, help="the real bundle: generate from it")
+    ap.add_argument("--pack", type=Path, default=None, help="the pack's mandarin/ directory, checked against the bundle")
+    a = ap.parse_args()
+    a.out = a.out_opt or a.out
+    if a.bundle is not None:
+        if a.pack is None:
+            raise SystemExit("--bundle needs --pack")
+        return real_main(a)
+    out_dir = Path(a.out)
     if digest(CMUDICT) != CMUDICT_SHA:
         raise SystemExit(f"{CMUDICT}: sha256 {digest(CMUDICT)} is not the pinned public CMUdict {CMUDICT_SHA}")
     os.environ["AF_BUNDLE"] = str(BUNDLE)

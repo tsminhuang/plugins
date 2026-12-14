@@ -292,6 +292,17 @@ def main():
     with open(os.path.join(args.out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1, ensure_ascii=False)
         f.write("\n")
+    provenance = {
+        "sources": {name: {"path": path, "bytes": os.path.getsize(path), "sha256": sources[name]["sha256"]}
+                    for name, path in inputs.items()},
+        "outputs": files,
+        "python": sys.version.split()[0],
+        "unidata": unicodedata.unidata_version,
+        "note": "spacy-pkuseg 1.0.2 models, Apache-2.0; hanziconv 0.3.2 charmap, LGPL-3.0",
+    }
+    with open(os.path.join(args.out, "PROVENANCE.json"), "w", encoding="utf-8") as f:
+        json.dump(provenance, f, indent=1, ensure_ascii=False)
+        f.write("\n")
     print("pack_pkuseg: %d files, %d bytes" % (len(files) + 1, sum(v["bytes"] for v in files.values()) + os.path.getsize(os.path.join(args.out, "meta.json"))))
 
 

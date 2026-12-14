@@ -1231,11 +1231,14 @@ pub fn accentedToNumbered(a: Allocator, acc: []const u8) Error!?[]const u8 {
         const st = nextAt(acc, 0);
         return std.fmt.allocPrint(a, "{s}5", .{acc[st..]}) catch error.OutOfMemory;
     }
+    // dragonmapper's `_accented_vowel_to_numbered` (`transcriptions.py:172-196`): an accented vowel carries the
+    // tone; a plain vowel is not a tone-5 answer, or the first plain vowel of `qiú` would end the scan before its
+    // `ú`. With no accented vowel the syllable is neutral (tone 5).
     var scan = (std.unicode.Utf8View.init(acc) catch return error.BadUtf8).iterator();
     while (scan.nextCodepointSlice()) |slice| {
         const cp = std.unicode.utf8Decode(slice) catch return error.BadUtf8;
         for (vowel_rows) |row| {
-            for (row.accented, 0..) |ac, k| {
+            for (row.accented[0..4], 0..) |ac, k| {
                 if (!cpEq(ac, cp)) continue;
                 const num = try replaceAll(a, acc, ac, row.base);
                 return std.fmt.allocPrint(a, "{s}{d}", .{ num, k + 1 }) catch error.OutOfMemory;
@@ -1452,11 +1455,11 @@ pub fn call(self: *const Frontend, a: Allocator, req: Request, diag: ?*Diag) Err
     try plainStretch(&ctx, self, req, &group, &units, req.text, cps, at, @min(cursor, cps.len), cps.len);
     if (units.items.len == 0) return ctx.refuse(.no_spoken_word_units, "no_spoken_word_units", .{});
 
-    return .{
-        .arena = arena,
-        .units = units.toOwnedSlice(ctx.arena) catch return error.OutOfMemory,
-        .lm_text = try encode(ctx.arena, lm),
-    };
+    // Allocate everything the result keeps before the arena is copied into the result: a copy taken first would
+    // not see a chunk grown afterwards, and `deinit` would leak it (three long texts of the real corpus did).
+    const units_out = units.toOwnedSlice(ctx.arena) catch return error.OutOfMemory;
+    const lm_text = try encode(ctx.arena, lm);
+    return .{ .arena = arena, .units = units_out, .lm_text = lm_text };
 }
 
 const Ov = struct { start: usize, end: usize, syllables: []const []const u8, span: Span };
@@ -2338,6 +2341,12 @@ test "tts_bluemagpie_v2 mandarin: the accented/numbered conversions mirror drago
         .{ .in = "ǎi", .out = "ai3" },
         .{ .in = "ma", .out = "ma5" },
         .{ .in = "ā", .out = "a1" },
+        .{ .in = "qiú", .out = "qiu2" },
+        .{ .in = "biàn", .out = "bian4" },
+        .{ .in = "duì", .out = "dui4" },
+        .{ .in = "jiǒng", .out = "jiong3" },
+        .{ .in = "huā", .out = "hua1" },
+        .{ .in = "lüè", .out = "lüe4" },
     };
     for (to_num) |c| {
         const got = (try accentedToNumbered(a, c.in)).?;

@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -190,12 +191,12 @@ class Stub:
         return [(list(p), 0.0) for p in self.table.get(w, [])][:k]
 
 
-def cases(english, stress, g2p):
+def cases(english, stress, g2p, model_nbest=MODEL_NBEST, corpus_words=WORDS):
     lex, lex1 = english.Lexicon(), stress.StressLexicon()
     reader = g2p.Reader(table=True, voted=True, model=False)
-    reader.g2p = Stub(MODEL_NBEST)
+    reader.g2p = Stub(model_nbest)
     out = []
-    for word in WORDS:
+    for word in corpus_words:
         ph, how = lex.phones(word)
         a, ahow = reader.alts(word)
         asked = list(reader.g2p.keys)                     # where the reference ran the model for `alts`
@@ -205,44 +206,157 @@ def cases(english, stress, g2p):
                         # what the engine (`engine.py:708`) and the code-switch front end (`frontend_cs.py:33`) read of the word
                         stressed=lex1.read(word, spell_unknown=True), spelled=lex.spell(word),
                         alts=a if a is not None else None, alts_how=ahow,
-                        nbest=MODEL_NBEST.get(g2p.key(word), []),
+                        nbest=model_nbest.get(g2p.key(word), []),
                         asked=asked, split_at=split_at, split_asked=list(reader.g2p.keys)))
     return out
 
 
+def cmp_words(path):
+    """Every `word` a CMUdict-shaped file yields (`english.py:25-30` / `english_g2p.py:54-58`)."""
+    out = []
+    for line in path.read_text(encoding='utf-8').splitlines():
+        f = line.split('#')[0].split()
+        if len(f) > 1:
+            out.append(f[0])
+    return out
+
+
+def stride(seq, n):
+    """A deterministic sample of at most about `n` entries, first to last."""
+    step = max(1, len(seq) // n)
+    return list(seq)[::step]
+
+
+def real_corpus(bundle, g2p):
+    """The corpus the real tables themselves decide, plus the scratch corpus's edge cases.
+
+    Every word of `extra.dict`, every word of `g2p_lexicon.json`, every spelling that collapses into another one
+    under `key()` (the reader keeps the file's last, `english_g2p.py:59`), every table spelling `key()` rewrites,
+    a stride sample of the n-best table, every CMUdict word carrying punctuation and a stride sample of the rest.
+    """
+    words = list(WORDS)
+    tables = {}
+    for name in ('g2p_words.json', 'g2p_words_compound.json', 'g2p_lexicon.json', 'en_common.json'):
+        tables[name] = json.loads((bundle / 'tables' / name).read_text(encoding='utf-8'))
+    extra = cmp_words(bundle / 'tables/extra.dict')
+    words += extra
+    words += list(tables['g2p_lexicon.json'])
+    by_key = {}
+    for name in ('g2p_words.json', 'g2p_words_compound.json'):
+        for w in tables[name]:
+            by_key.setdefault(g2p.key(w), []).append(w)
+    collisions = [w for v in by_key.values() if len(v) > 1 for w in v]
+    rewritten = [w for name in ('g2p_words.json', 'g2p_words_compound.json') for w in tables[name]
+                 if g2p.key(w) != w.lower() or any(c not in "abcdefghijklmnopqrstuvwxyz'" for c in w.lower())]
+    words += collisions + rewritten
+    rest = sorted(set(tables['g2p_words.json']) | set(tables['g2p_words_compound.json']))
+    words += stride(rest, 4000)
+    cmu = cmp_words(bundle / 'third_party/cmudict.dict')
+    punct = [w for w in cmu if not re.fullmatch(r"[A-Za-z']+", w)]
+    words += punct
+    words += stride(sorted(set(cmu)), 3000)
+    note = {'extra.dict': len(extra), 'voted': len(tables['g2p_lexicon.json']),
+            'key_collisions': len(collisions) // 2 if collisions else 0,
+            'collided_spellings': len(collisions), 'key_rewritten': len(rewritten),
+            'nbest_sampled': len(stride(rest, 4000)), 'cmudict': len(cmu),
+            'cmudict_punctuation': len(punct), 'cmudict_sampled': len(stride(sorted(set(cmu)), 3000))}
+    return list(dict.fromkeys(words)), note
+
+
+REAL_LINKS = {'models/cmudict.dict': 'third_party/cmudict.dict',
+              'models/extra.dict': 'tables/extra.dict',
+              'models/en_common.json': 'tables/en_common.json',
+              'models/g2p_lexicon.json': 'tables/g2p_lexicon.json',
+              'data/g2p_words.json': 'tables/g2p_words.json',
+              'data/g2p_words_compound.json': 'tables/g2p_words_compound.json'}
+
+
+def real_run(bundle, out):
+    """The reference modules reading the real bundle: copies of the modules beside links to the bundle's files."""
+    run = out / 'ref'
+    if run.exists():
+        shutil.rmtree(run)
+    (run / 'models').mkdir(parents=True)
+    (run / 'data').mkdir(parents=True)
+    for name in ('english.py', 'english_stress.py', 'english_g2p.py'):
+        shutil.copyfile(REFERENCE / 'renderer-v6' / name, run / name)
+    for rel, target in REAL_LINKS.items():
+        (run / rel).symlink_to((bundle / target).resolve())
+    return run
+
+
+def check_pack(pack, bundle):
+    """The pack was built from this bundle: its sidecar's source and output hashes hold."""
+    prov = json.loads((pack / 'PROVENANCE.json').read_text(encoding='utf-8'))
+    if prov['reference']['revision'] != '7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0':
+        raise SystemExit(f"{pack}: sidecar revision {prov['reference']['revision']} is not the bundle's")
+    for rel, info in prov['sources'].items():
+        got = sha256(bundle / rel)
+        if got != info['sha256']:
+            raise SystemExit(f'{pack}: source {rel} is {got}, the sidecar records {info["sha256"]}')
+    for name, info in prov['outputs'].items():
+        got = sha256(pack / name)
+        if got != info['sha256']:
+            raise SystemExit(f'{pack}: {name} is {got}, the sidecar records {info["sha256"]}')
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('bundle', nargs='?', default='/tmp/bm/v2/fe-bundle-english')
+    ap.add_argument('bundle', nargs='?', default=None)
+    ap.add_argument('--bundle', dest='real_bundle', type=Path, default=None, help='the real bundle: generate from it')
+    ap.add_argument('--pack', type=Path, default=None, help="the pack's english/ directory, checked against the bundle")
     ap.add_argument('--out', default='/tmp/bm/v2/fx/english/english.json')
     a = ap.parse_args()
     rev = os.popen(f'git -C {REFERENCE} rev-parse HEAD').read().strip()
     if not rev.startswith(REVISION):
         raise SystemExit(f'{REFERENCE} is at {rev}, not {REVISION}')
-    bundle = Path(a.bundle)
-    run = write_bundle(bundle)
-    english, stress, g2p = load(run)
-    fixture = dict(
-        revision=REVISION,
-        assets=dict(
-            cmudict=dict(url=CMUDICT_URL, bytes=CMUDICT.stat().st_size, sha256=sha256(CMUDICT),
-                         entries=len(english.Lexicon().d)),
-            tables={p.name: sha256(p) for p in sorted((bundle / 'tables').iterdir())},
-        ),
-        cases=cases(english, stress, g2p),
-    )
-    out = Path(a.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if a.real_bundle is not None:
+        bundle = a.real_bundle.resolve()
+        if a.pack is None:
+            raise SystemExit('--bundle needs --pack')
+        check_pack(a.pack.resolve(), bundle)
+        out_dir = Path(a.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / 'english.json'
+        run = real_run(bundle, out_dir)
+        english, stress, g2p = load(run)
+        words, note = real_corpus(bundle, g2p)
+        fixture = dict(
+            revision=REVISION,
+            real=True,
+            assets=dict(
+                bundle=str(bundle), sources={rel: sha256(bundle / rel) for rel in REAL_LINKS.values()},
+                note=note,
+            ),
+            cases=cases(english, stress, g2p, model_nbest={}, corpus_words=words),
+        )
+    else:
+        out = Path(a.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        bundle = Path(a.bundle or '/tmp/bm/v2/fe-bundle-english')
+        run = write_bundle(bundle)
+        english, stress, g2p = load(run)
+        fixture = dict(
+            revision=REVISION,
+            assets=dict(
+                cmudict=dict(url=CMUDICT_URL, bytes=CMUDICT.stat().st_size, sha256=sha256(CMUDICT),
+                             entries=len(english.Lexicon().d)),
+                tables={p.name: sha256(p) for p in sorted((bundle / 'tables').iterdir())},
+            ),
+            cases=cases(english, stress, g2p),
+        )
     out.write_text(json.dumps(fixture, ensure_ascii=False, indent=1) + '\n')
-    hows = {}
+    hows, ahows = {}, {}
     for c in fixture['cases']:
         hows[c['how']] = hows.get(c['how'], 0) + 1
-    ahows = {}
-    for c in fixture['cases']:
         ahows[c['alts_how']] = ahows.get(c['alts_how'], 0) + 1
+    splits = [(c['word'], c['split_at']) for c in fixture['cases'] if c['split_at']]
     print(f'{len(fixture["cases"])} cases -> {out}')
+    if fixture.get('real'):
+        print('  corpus:', fixture['assets']['note'])
     print('  lexicon how:', dict(sorted(hows.items())))
     print('  reader  how:', dict(sorted(ahows.items())))
-    print('  splits at:', [(c['word'], c['split_at']) for c in fixture['cases'] if c['split_at']])
+    print(f'  {len(splits)} splits at:', splits[:10], '…' if len(splits) > 10 else '')
 
 
 if __name__ == '__main__':

@@ -21,6 +21,7 @@ sha256, the body length and the body's sha256, so a truncated or hand-edited fil
 import hashlib
 import json
 import struct
+import argparse
 import sys
 import unicodedata
 from pathlib import Path
@@ -217,6 +218,24 @@ def pack_zhuyin(out):
     return write_table(out, "zhuyin", KINDS["zhuyin"], hashlib.sha256(b"").digest(), body), len(rows)
 
 
+def pack_simplify(out):
+    """hanziconv 0.3.2's traditional->simplified map, one codepoint each (`charmap.py:20-30`), as `config.parseSimplify`
+    reads it: `[[trad, simp], ...]` sorted by the traditional codepoint. `HanziConv.__convert` finds the FIRST index of
+    a character in the table string (`hanziconv/__init__.py`), so a character listed twice keeps its first mapping
+    (峽 -> 崃, 濾 -> 泸, not the later 峡 / 滤)."""
+    from hanziconv.charmap import simplified_charmap, traditional_charmap
+    pairs, seen = [], set()
+    for tc, sc in zip(traditional_charmap, simplified_charmap):
+        cp = ord(tc)
+        if cp not in seen:
+            seen.add(cp)
+            pairs.append([cp, ord(sc)])
+    pairs.sort()
+    path = out / "simplify.json"
+    path.write_text(json.dumps(pairs, separators=(",", ":")) + "\n", encoding="utf-8")
+    return path, len(pairs)
+
+
 def ranges(predicate):
     out, start, prev = [], None, None
     for cp in range(0x110000):
@@ -273,9 +292,67 @@ def pack_unicode(out):
         (len(nfkc), len(lower), len(pz), len(space), len(nd))
 
 
+REVISION = "7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0"
+
+
+def sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def sums_result(bundle):
+    """The bundle's own `SHA256SUMS`, re-checked file by file."""
+    path = bundle / "SHA256SUMS"
+    if not path.exists():
+        raise SystemExit(f"{path} is missing; every bundle records one")
+    listed, verified, mismatched = 0, 0, {}
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        recorded, rel = line.split("  ", 1)
+        listed += 1
+        actual = sha256_file(bundle / rel)
+        if actual == recorded:
+            verified += 1
+        else:
+            mismatched[rel] = {"recorded": recorded, "actual": actual}
+    note = None
+    if "README.md" in mismatched:
+        note = "README.md differs from its recorded sum upstream (a document, not a weight)"
+    return {"files": listed, "verified": verified, "mismatched": mismatched, "note": note}
+
+
+def relative(bundle, path):
+    try:
+        return str(Path(path).resolve().relative_to(Path(bundle).resolve()))
+    except ValueError:
+        return str(path)
+
+
+def provenance(bundle, sources, outputs):
+    import dragonmapper
+    import hanziconv
+    return {
+        "reference": {"repo": "OpenFormosa/BlueMagpie-TTS-v2", "revision": REVISION,
+                      "frontend_revision_constant": MODEL_REVISION},
+        "bundle": str(bundle),
+        "sha256sums": sums_result(bundle),
+        "sources": {relative(bundle, p): {"bytes": Path(p).stat().st_size, "sha256": sha256_file(p)}
+                    for p in sources},
+        "libraries": {"unicodedata": unicodedata.unidata_version, "dragonmapper": dragonmapper.__version__,
+                      "hanziconv": hanziconv.__version__},
+        "outputs": {p.name: {"bytes": p.stat().st_size, "sha256": sha256_file(p)} for p in outputs},
+    }
+
+
 def main():
-    bundle = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/bm/v2/fe-bundle-mandarin")
-    out = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/tmp/bm/v2/mandarin/pack")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("bundle", nargs="?", default="/tmp/bm/v2/fe-bundle-mandarin")
+    ap.add_argument("out", nargs="?", default="/tmp/bm/v2/mandarin/pack")
+    ap.add_argument("--bundle", dest="bundle_opt", type=Path, default=None)
+    ap.add_argument("--out", dest="out_opt", type=Path, default=None)
+    a = ap.parse_args()
+    bundle = a.bundle_opt or Path(a.bundle)
+    out = a.out_opt or Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     root = bundle / "third_party/mfa_mandarin"
     tables = bundle / "tables"
@@ -325,20 +402,13 @@ def main():
     written.append(path)
     print(f"[pack] unicode {unicodedata.unidata_version}: nfkc {counts[0]}, lower {counts[1]}, "
           f"P/Z {counts[2]}, space {counts[3]}, Nd {counts[4]}")
+    path, nsimplify = pack_simplify(out)
+    written.append(path)
+    print(f"[pack] simplify: {nsimplify} pairs (hanziconv {__import__('hanziconv').__version__})")
 
-    sums = "".join(f"{digest(p)}  {p.name}\n" for p in written)
-    (out / "SHA256SUMS").write_text(sums)
-    sources = {
-        "reference": {"repo": "OpenFormosa/BlueMagpie-TTS-v2", "commit": "458703a48557e323c15956ba1819e5e9877a9567",
-                      "frontend_revision_constant": MODEL_REVISION},
-        "bundle": {"dictionary": digest(dictionary_path), "inventory": digest(inventory_path),
-                   "memo": digest(memo_path), "stats": digest(stats_path), "pins": digest(pins_path),
-                   "pins_document": pins},
-        "libraries": {"unicodedata": unicodedata.unidata_version,
-                      "dragonmapper": __import__("dragonmapper").__version__},
-        "pack": {p.name: digest(p) for p in written},
-    }
-    (out / "sources.json").write_text(json.dumps(sources, indent=1, ensure_ascii=False))
+    sources = [dictionary_path, inventory_path, memo_path, stats_path, pins_path]
+    doc = provenance(bundle, sources, written)
+    (out / "PROVENANCE.json").write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     total = sum(p.stat().st_size for p in written)
     print(f"[pack] {len(written)} tables, {total} bytes -> {out}")
 
