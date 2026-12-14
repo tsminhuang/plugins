@@ -26,16 +26,18 @@ pub const Body = struct {
     seed: u64 = 0,
     steps: u32 = 8,
     cfg: f32 = 2.5,
-    rate: f32 = 1.0,
+    /// Seconds and rates are f64: the reference parses Python floats and rounds ticks in float64 (`control.py:149`),
+    /// and an f32 `0.8` lands on the other side of a half tick.
+    rate: f64 = 1.0,
     max_chars: u32 = 60,
     voice_source: VoiceSource = .anchor,
     /// Seconds: the exact length of the whole output (`fit` then fills it).
-    duration: ?f32 = null,
+    duration: ?f64 = null,
     fit: Fit = .auto,
     /// Null: `cfg` everywhere.
     tail: ?Tail = .{ .scale = 1.0, .seconds = 0.2 },
     /// The least silence after the last phone of a chunk with natural timing; null: the plan as it is.
-    end_pause: ?f32 = 0.3,
+    end_pause: ?f64 = 0.3,
 };
 
 /// The bounds of the knobs: request JSON is untrusted, so every field has one.
@@ -44,12 +46,12 @@ pub const Limits = struct {
     description_code_points: usize = 200,
     steps: u32 = 64,
     cfg: f32 = 20.0,
-    rate_min: f32 = 0.5,
-    rate_max: f32 = 2.0,
+    rate_min: f64 = 0.5,
+    rate_max: f64 = 2.0,
     max_chars: u32 = 200,
-    duration_max: f32 = 300.0,
+    duration_max: f64 = 300.0,
     tail: f32 = 5.0,
-    end_pause: f32 = 10.0,
+    end_pause: f64 = 10.0,
 };
 
 /// What a body becomes. `ok` carries `body`; every other case names the field it refused, when it has one.
@@ -131,8 +133,8 @@ fn number(v: std.json.Value) ?f64 {
 }
 
 /// `in` when it lies in `lo ..= hi`, else null.
-fn within(x: f64, lo: f64, hi: f64) ?f32 {
-    return if (x >= lo and x <= hi) @floatCast(x) else null;
+fn within(x: f64, lo: f64, hi: f64) ?f64 {
+    return if (x >= lo and x <= hi) x else null;
 }
 
 fn codePoints(s: []const u8) ?usize {
@@ -218,8 +220,8 @@ pub fn parse(scratch: []u8, raw: []const u8, caps: Limits) Parsed {
     }
     if (o.get("duration")) |dv| {
         const d = number(dv) orelse return .{ .case = .bad_duration, .field = "duration" };
-        if (!(d > 0) or d > @as(f64, @floatCast(caps.duration_max))) return .{ .case = .bad_duration, .field = "duration" };
-        out.body.duration = @floatCast(d);
+        if (!(d > 0) or d > caps.duration_max) return .{ .case = .bad_duration, .field = "duration" };
+        out.body.duration = d;
     }
     if (o.get("fit")) |fv| {
         if (fv != .string) return .{ .case = .bad_fit, .field = "fit" };
@@ -294,13 +296,13 @@ test "tts_bluemagpie_v2 request: the defaults are the reference's synthesis defa
     try testing.expectEqual(@as(u64, 0), p.body.seed);
     try testing.expectEqual(@as(u32, 8), p.body.steps);
     try testing.expectEqual(@as(f32, 2.5), p.body.cfg);
-    try testing.expectEqual(@as(f32, 1.0), p.body.rate);
+    try testing.expectEqual(@as(f64, 1.0), p.body.rate);
     try testing.expectEqual(@as(u32, 60), p.body.max_chars);
     try testing.expectEqual(VoiceSource.anchor, p.body.voice_source);
     try testing.expect(p.body.duration == null);
     try testing.expectEqual(Fit.auto, p.body.fit);
     try testing.expectEqual(Tail{ .scale = 1.0, .seconds = 0.2 }, p.body.tail.?);
-    try testing.expectEqual(@as(f32, 0.3), p.body.end_pause.?);
+    try testing.expectEqual(@as(f64, 0.3), p.body.end_pause.?);
 }
 
 test "tts_bluemagpie_v2 request: the decoded text outlives the stack the parse ran on" {
@@ -312,7 +314,7 @@ test "tts_bluemagpie_v2 request: the decoded text outlives the stack the parse r
     try testing.expectEqualStrings("你好，世界。", p.body.text);
     try testing.expectEqual(@as(u32, 4), p.body.steps);
     try testing.expectEqual(@as(f32, 1.5), p.body.cfg);
-    try testing.expectEqual(@as(f32, 1.25), p.body.rate);
+    try testing.expectEqual(@as(f64, 1.25), p.body.rate);
 }
 
 /// Overwrites the stack where `parse`'s frame was, so text that still pointed into the parser's own buffer reads
@@ -388,8 +390,11 @@ test "tts_bluemagpie_v2 request: cfg is a number above 0, rate lies in its range
     try bad("{\"input\":\"x\",\"rate\":0}", .bad_rate, "rate");
     try bad("{\"input\":\"x\",\"rate\":2.5}", .bad_rate, "rate");
     try bad("{\"input\":\"x\",\"rate\":\"1\"}", .bad_rate, "rate");
-    try testing.expectEqual(@as(f32, 0.5), parse(testScratch(), "{\"input\":\"x\",\"rate\":0.5}", limits).body.rate);
-    try testing.expectEqual(@as(f32, 2), parse(testScratch(), "{\"input\":\"x\",\"rate\":2}", limits).body.rate);
+    try testing.expectEqual(@as(f64, 0.5), parse(testScratch(), "{\"input\":\"x\",\"rate\":0.5}", limits).body.rate);
+    try testing.expectEqual(@as(f64, 2), parse(testScratch(), "{\"input\":\"x\",\"rate\":2}", limits).body.rate);
+    // Bit for bit the float64 the reference parses, not the float32 nearest to it.
+    try testing.expectEqual(@as(f64, 0.8), parse(testScratch(), "{\"input\":\"x\",\"rate\":0.8}", limits).body.rate);
+    try testing.expectEqual(@as(f64, 3.3), parse(testScratch(), "{\"input\":\"x\",\"duration\":3.3}", limits).body.duration.?);
 }
 
 test "tts_bluemagpie_v2 request: max_chars is an integer from 1 to its bound" {
@@ -406,7 +411,7 @@ test "tts_bluemagpie_v2 request: the voice source, the duration and the fit are 
     try testing.expectEqual(VoiceSource.none, parse(testScratch(), "{\"input\":\"x\",\"no_reference\":\"none\"}", limits).body.voice_source);
     try bad("{\"input\":\"x\",\"no_reference\":\"random\"}", .bad_voice_source, "no_reference");
     try bad("{\"input\":\"x\",\"no_reference\":1}", .bad_voice_source, "no_reference");
-    try testing.expectEqual(@as(f32, 3), parse(testScratch(), "{\"input\":\"x\",\"duration\":3.0}", limits).body.duration.?);
+    try testing.expectEqual(@as(f64, 3), parse(testScratch(), "{\"input\":\"x\",\"duration\":3.0}", limits).body.duration.?);
     try bad("{\"input\":\"x\",\"duration\":0}", .bad_duration, "duration");
     try bad("{\"input\":\"x\",\"duration\":-2}", .bad_duration, "duration");
     try bad("{\"input\":\"x\",\"duration\":301}", .bad_duration, "duration");
@@ -426,8 +431,8 @@ test "tts_bluemagpie_v2 request: tail guidance is SCALE:SECONDS or off, the end 
     try bad("{\"input\":\"x\",\"tail_guidance\":\"1.0:-1\"}", .bad_tail, "tail_guidance");
     try bad("{\"input\":\"x\",\"tail_guidance\":\"1.0:s\"}", .bad_tail, "tail_guidance");
     try bad("{\"input\":\"x\",\"tail_guidance\":1}", .bad_tail, "tail_guidance");
-    try testing.expectEqual(@as(f32, 0.5), parse(testScratch(), "{\"input\":\"x\",\"end_pause\":0.5}", limits).body.end_pause.?);
-    try testing.expectEqual(@as(f32, 0), parse(testScratch(), "{\"input\":\"x\",\"end_pause\":0}", limits).body.end_pause.?);
+    try testing.expectEqual(@as(f64, 0.5), parse(testScratch(), "{\"input\":\"x\",\"end_pause\":0.5}", limits).body.end_pause.?);
+    try testing.expectEqual(@as(f64, 0), parse(testScratch(), "{\"input\":\"x\",\"end_pause\":0}", limits).body.end_pause.?);
     try testing.expect(parse(testScratch(), "{\"input\":\"x\",\"end_pause\":\"off\"}", limits).body.end_pause == null);
     try bad("{\"input\":\"x\",\"end_pause\":-1}", .bad_end_pause, "end_pause");
     try bad("{\"input\":\"x\",\"end_pause\":\"0.5\"}", .bad_end_pause, "end_pause");
