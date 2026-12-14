@@ -1,0 +1,89 @@
+tts_bluemagpie_v2
+
+BlueMagpie-TTS V2 model and reference implementation: OpenFormosa
+(https://github.com/OpenFormosa/BlueMagpie-TTS-v2), Apache-2.0, Copyright 2026 OpenFormosa
+(`LICENSE` in the reference), at commit 458703a48557e323c15956ba1819e5e9877a9567. The plugin's port of the
+model, its text front end and its render pipeline is most of this folder; each file's doc comment
+names the reference module and lines it reproduces. `control.zig`, `frontend.zig`,
+`frontend_plan.zig`, `pkuseg.zig`, `mandarin.zig`, `english.zig`, `taiwanese.zig`,
+`taiwanese_ods.zig`, `g2p_zh.zig`, `fst.zig`, `heads.zig`, `tokens.zig`, `timing.zig`, `score.zig`,
+`flow.zig`, `decode.zig`, `voice.zig`, `watermark.zig`, `barbet.zig`, `campplus.zig`,
+`engine.zig` and `engine_plan.zig` are ports of it. `tools/convert_pack.py` and the
+`tools/pack_*.py` scripts build the pack from the bundle.
+
+BlueMagpie-TTS V2 weights: the Hugging Face bundle `OpenFormosa/BlueMagpie-TTS-v2` at revision
+7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0 (`tables/*/PROVENANCE.json` in the pack), Apache-2.0
+(`LICENSE`, Copyright 2026 OpenFormosa; `config.json` states `"license": "apache-2.0"`). Its
+`NOTICE.md` says code, documentation and weights are Apache-2.0 except the components below, which
+it names. The plugin loads the pack those weights are converted into and grants no license to them.
+
+Barbet 1B structured SFT: the frozen text encoder. voidful / OpenFormosa
+(https://huggingface.co/OpenFormosa/barbet-1b-structured-sft), Apache-2.0 (`LICENSE`;
+`NOTICE.md`, Copyright 2026 voidful), at commit 25f6d3f1b6e0ce24e14c6f57ea12fc5d461df521
+(`resolved_commit.txt`; `scripts/download_assets.py` downloads it). `barbet.zig` is the port of
+`modeling_barbet.py`; the pack's `model.safetensors` and `tokenizer.json` are the release.
+
+CAM++ speaker encoder: the 3D-Speaker model, the ONNX file distributed with
+FunAudioLLM/CosyVoice2-0.5B, sha256
+a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73, unchanged (`NOTICE.md:9`;
+the bundle's `third_party/README.md`). Apache-2.0 per those two files. Which 3D-Speaker checkpoint
+the ONNX file was exported from is not stated upstream (`NOTICE.md`). `campplus.zig` is the port; the
+pack's `campplus.safetensors` and `campplus.safetensors.json` are its initializers and geometry
+(`tools/onnx_to_safetensors.py`).
+
+CMU Pronouncing Dictionary: BSD-2-Clause (`NOTICE.md:12`; the bundle's `third_party/README.md`).
+No revision is stated in the bundle. `english.zig` reads the lexicon and n-best tables
+`tools/pack_english.py` builds from it.
+
+Montreal Forced Aligner Mandarin (Taiwan) model `mandarin_taiwan_mfa`, its pronunciation dictionary
+and its G2P model: CC BY 4.0 (the bundle's `third_party/mfa_mandarin/ATTRIBUTION.md`;
+`NOTICE.md:11`), at the revision the reference pins, cfbee14002d514fcf411c16676877a96b7afe6ff
+(`mfa_frontend.py:17`). `mandarin.zig`, `g2p_zh.zig` and `fst.zig` read the pack's `tables/mandarin`
+and `tables/g2p_zh`, which `tools/pack_mandarin.py` and `tools/pack_g2p_zh.py` derive from it;
+`model.fst` is copied unchanged.
+
+Montreal Forced Aligner 3.4.3, `mfa_lite`'s `PhonetisaurusRewriter`, `ChineseTokenizer` and
+`TokenizedText`: MIT, Copyright (c) 2016 Michael McAuliffe and contributors
+(the reference's `renderer-v5/mfa_lite/__init__.py:1-7`; `NOTICE.md:13`). `pkuseg.zig` reproduces the
+token pipeline the reference builds on it, and `fst.zig` reproduces the rewriter's decode.
+
+spacy-pkuseg 1.0.2: MIT (`spacy_pkuseg-1.0.2.dist-info/METADATA`: `License: MIT`). `pkuseg.zig`
+ports its character CRF, its feature extraction and its 35-tag postag pass. The two model files it
+runs (`spacy_ontonotes`, `postag`) come from the URLs in its `config.py` and carry no licence file
+in their archives; the pack's `tables/pkuseg/PROVENANCE.json` records them as "Apache-2.0" without
+naming a source.
+
+hanziconv 0.3.2: Apache-2.0 (`hanziconv-0.3.2.dist-info/METADATA`: `License: Apache 2.0`; the
+header of `hanziconv/hanziconv.py`). Its two character tables are the traditional-to-simplified map
+`pkuseg.zig` runs (`tables/pkuseg/hanzi`) and the pack's `tables/mandarin/simplify.json`.
+
+dragonmapper 0.3.0: MIT (`dragonmapper-0.3.0.dist-info/licenses/LICENSE.txt`). Its pinyin tables
+supply the character and word readings in the pack's `tables/g2p_zh` (`g2p_zh.zig:18-21`), which
+are CC-CEDICT-derived. The CC-CEDICT terms are not stated in dragonmapper's distribution: no
+licence file in it covers that data.
+
+zhon 2.1.1: MIT (`zhon-2.1.1.dist-info/METADATA`). `g2p_zh.zig` reproduces its pinyin vowel letters
+and lowercase letter set.
+
+教育部《臺灣台語常用詞辭典》 (Ministry of Education, Taiwan), open-data file `kautian.ods`,
+edition of 2026-12-06, unchanged: CC BY-ND 3.0 TW, <https://sutian.moe.edu.tw> (`NOTICE.md:15`).
+`taiwanese_ods.zig` reads it; the pack ships it unchanged as `tables/taiwanese/kautian.ods`.
+
+AudioSeal: Meta (`facebookresearch/audioseal` 0.2.1), MIT, Copyright (c) Meta Platforms, Inc. and
+affiliates (`watermark/LICENSE`; `NOTICE.md:16`, code and weights). `watermark.zig` is a
+clean-room port of the published architecture, not a copy of its code; the pack's
+`watermark.safetensors` is `watermark/generator.pth`.
+
+torchaudio 2.11's Kaldi `fbank` (`compliance/kaldi.py`) is the feature recipe `voice.zig` computes;
+no torchaudio code is copied, and no licence file for it is among the bundle's sources.
+
+Pynini 2.1.7 with OpenFst 1.8.4 (`requirements.txt:20`; `fst.zig` mirrors OpenFst 1.8.4):
+Apache-2.0. Pynini's package metadata states `License: Apache 2.0` and OpenFst's `COPYING` is the
+Apache License 2.0. They are an algorithm reference only: `fst.zig` reads the model's own
+`model.fst` and composes it itself; no Pynini or OpenFst code is copied.
+
+Python's Unicode tables (Unicode 15.0.0, Python 3.12.13; `tables/pkuseg/PROVENANCE.json`): the
+lowercase, Nd, NFKC and punctuation/separator tables under `tables/pkuseg/unicode/`, which
+`pkuseg.zig` reads. No licence file for these tables is among the sources the pack was built from.
+
+Plugin source: this repository, same license as the repository.
