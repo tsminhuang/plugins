@@ -50,8 +50,7 @@ token pipeline the reference builds on it, and `fst.zig` reproduces the rewriter
 spacy-pkuseg 1.0.2: MIT (`spacy_pkuseg-1.0.2.dist-info/METADATA`: `License: MIT`). `pkuseg.zig`
 ports its character CRF, its feature extraction and its 35-tag postag pass. The two model files it
 runs (`spacy_ontonotes`, `postag`) come from the URLs in its `config.py` and carry no licence file
-in their archives; the pack's `tables/pkuseg/PROVENANCE.json` records them as "Apache-2.0" without
-naming a source.
+in their archives, as the pack's `tables/pkuseg/PROVENANCE.json` states.
 
 hanziconv 0.3.2: Apache-2.0 (`hanziconv-0.3.2.dist-info/METADATA`: `License: Apache 2.0`; the
 header of `hanziconv/hanziconv.py`). Its two character tables are the traditional-to-simplified map
