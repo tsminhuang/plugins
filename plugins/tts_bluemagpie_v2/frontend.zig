@@ -111,6 +111,11 @@ pub const Result = struct {
 // ── the request ──
 
 /// One request's text to the engine's chunks (`engine.py:947-1006`, `_prepare`'s first half).
+///
+/// Nothing below frees into the request's arena. A chunk keeps slices of what its steps built: its text is the
+/// layout's, its units name the front ends' phones, its prompt ids are a tokenizer's output, and the Taiwanese
+/// front end's description goes to the prompt. `Allocator.free` writes `undefined` over a slice before the
+/// arena sees it, so one of those frees would corrupt the chunk; `Result.deinit` releases the whole arena.
 pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
     var arena = std.heap.ArenaAllocator.init(g.a);
     errdefer arena.deinit();
@@ -147,7 +152,6 @@ pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
 
     // ── the markup (`engine.py:950-954`) ──
     var diag: control.Diag = .{};
-    defer diag.deinit(aa);
     var num = NumberHook{ .g = g, .deps = deps };
     var split = SplitHook{ .deps = deps };
     const pre: ?control.Hook = if (deps.number_head and deps.heads != null and deps.barbet != null)
@@ -166,7 +170,6 @@ pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
             return error.Refused;
         },
     };
-    defer parsed.deinit();
 
     var lay = fplan.layout(aa, parsed.text, parsed.spans, parsed.pauses, parsed.anchors, body.max_chars, body.duration) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -180,7 +183,6 @@ pub fn planRequest(g: *Graph, deps: Deps, body: request.Body) Error!Result {
             return error.Unsupported;
         },
     };
-    defer lay.deinit();
 
     const chunks = try aa.alloc(plan.Chunk, lay.chunks.len);
     var description = body.description;
@@ -208,7 +210,6 @@ fn prepareChunk(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadUtf8,
     };
-    defer offs.deinit();
 
     var overrides: std.ArrayList(mandarin.Override) = .empty;
     var tl_spans: std.ArrayList(taiwanese.Span) = .empty;
@@ -237,13 +238,8 @@ fn prepareChunk(
             // Word boundaries come from the Mandarin front end (`engine.py:569-572`); a failure lets the Taiwanese
             // front end decide alone.
             const fe = runMandarin(g, aa, deps, text, &.{}) catch null;
-            defer if (fe) |f| {
-                var owned = f;
-                owned.deinit();
-            };
             // `mandarin.Unit.span` and `taiwanese.Word` are both byte offsets (`mandarin.zig:219`,
             // `engine.py:569-572`); converting to code points here made every `[台語]` text `BadSpan`.
-            _ = offs;
             if (fe) |f| for (f.units) |u| {
                 try boundary.append(aa, .{ .a = u.span[0], .b = u.span[1] });
             };
@@ -259,12 +255,10 @@ fn prepareChunk(
                 return error.Unsupported;
             },
         };
-        defer tw_res.deinit();
         place_out.* = tw_res.place;
         if (tw_res.place != null) description_out.* = tw_res.description;
 
         const bytes = barbet_plan.renderPrompt(aa, null, text) catch return error.Unsupported;
-        defer aa.free(bytes);
         const enc = tokens.encode(aa, deps.tok, bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidUtf8 => return error.BadUtf8,
@@ -273,10 +267,6 @@ fn prepareChunk(
                 return error.Unsupported;
             },
         };
-        defer {
-            aa.free(enc.ids);
-            aa.free(enc.offsets);
-        }
         const lm_off = tokens_plan.lmOffset(bytes, text) catch {
             kit.log.err("[tts_bluemagpie_v2] frontend: the prompt does not hold the text exactly once", .{});
             return error.BadTokens;
@@ -329,7 +319,6 @@ fn prepareChunk(
             };
             base = try runMandarin(g, aa, deps, zh, overrides.items);
         }
-        defer base.deinit();
         lm_text = base.lm_text;
 
         // The words as the front end answered them, their spans in code points of the text it was given.
@@ -350,7 +339,6 @@ fn prepareChunk(
                 return error.BadTokens;
             },
         };
-        defer bound.deinit(aa);
         plain_ids = try aa.dupe(u32, bound.ids);
         word_tokens = try aa.dupe(u32, bound.binding.tokens);
         prefix_token = bound.binding.prefix_token;
@@ -358,7 +346,6 @@ fn prepareChunk(
 
         if (tl_spans.items.len != 0) {
             var spliced = try splice(g, aa, deps, text, offs, list.items, tl_spans.items);
-            defer spliced.deinit();
             words = spliced.words;
             // The splice keeps the front end's words outside the stretches; their tokens were bound above.
             for (words) |*w| {
@@ -372,8 +359,6 @@ fn prepareChunk(
     if (tag) |t| {
         tagged = try std.mem.concat(aa, u8, &.{ t, lm_text });
         const it = tokens.prompt(aa, deps.tok, null, tagged) catch return error.Unsupported;
-        defer aa.free(it.ids);
-        defer aa.free(it.offsets);
         if (it.ids.len < plain_ids.len) return error.BadTokens;
         tsh = it.ids.len - plain_ids.len;
         // `assert it[first + tsh:] == iu[first:]` (`engine.py:691-692`): the tag only shifts the tokens.
@@ -388,14 +373,12 @@ fn prepareChunk(
     if (description) |desc| {
         const enc = tokens.prompt(aa, deps.tok, desc, tagged) catch return error.Unsupported;
         prompt_ids = enc.ids;
-        aa.free(enc.offsets);
         const base_len = plain_ids.len + tsh;
         if (enc.ids.len < base_len) return error.BadTokens;
         shift = @intCast(enc.ids.len - base_len);
     } else if (tag != null) {
         const enc = tokens.prompt(aa, deps.tok, null, tagged) catch return error.Unsupported;
         prompt_ids = enc.ids;
-        aa.free(enc.offsets);
     } else prompt_ids = plain_ids;
     const shift_tok: u32 = shift + @as(u32, @intCast(tsh));
 
@@ -414,8 +397,6 @@ fn prepareChunk(
             return error.BadTokens;
         },
     };
-    // The chunk keeps `units`, which came out of the request arena: only a failed return hands them back.
-    errdefer assembly.deinit();
     for (assembly.units) |*u| u.token += shift_tok;
 
     // ── the markup in the engine's byte offsets (`engine.py:744-751`) ──
@@ -473,21 +454,14 @@ fn tokenAt(enc: tokens.Encoded, lm_offset: usize, cp: usize) ?u32 {
 const Bound = struct {
     ids: []u32,
     binding: tokens_plan.Binding,
-
-    fn deinit(self: *Bound, a: Allocator) void {
-        a.free(self.ids);
-        self.binding.deinit(a);
-    }
 };
 
 fn bindWords(aa: Allocator, deps: Deps, lm_text: []const u8, spans: []const tokens_plan.Span) !Bound {
     const bytes = barbet_plan.renderPrompt(aa, null, lm_text) catch return error.Unsupported;
-    defer aa.free(bytes);
     const enc = tokens.encode(aa, deps.tok, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Unsupported,
     };
-    defer aa.free(enc.offsets);
     const lm = tokens_plan.lmOffset(bytes, lm_text) catch return error.BadTokens;
     const binding = tokens_plan.bind(aa, .{ .ids = enc.ids, .offsets = enc.offsets }, lm, spans) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -670,7 +644,6 @@ fn runMandarin(g: *Graph, aa: Allocator, deps: Deps, text: []const u8, overrides
         .overrides = overrides,
     };
     var diag: mandarin.Diag = .{};
-    defer diag.deinit(aa);
     return mandarin.call(deps.mandarin, aa, req, &diag) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.BadUtf8 => error.BadUtf8,
@@ -733,9 +706,6 @@ fn isPunctOrSpace(cp: u21) bool {
 
 const Spliced = struct {
     words: []fplan.Word,
-    fn deinit(self: *Spliced) void {
-        _ = self;
-    }
 };
 
 /// The final word list of a spliced chunk: the front end's words outside the Tâi-lô stretches, and one word (or one
@@ -775,7 +745,6 @@ fn splice(
             kit.log.err("[tts_bluemagpie_v2] frontend: not Tâi-Lô syllables: {s}", .{sp.tl});
             return error.Unsupported;
         };
-        defer parsed.deinit(aa);
         const syl = parsed.syllables;
         if (syl.len == 0) return error.Unsupported;
         for (syl) |s| if (taiwanese.phones(s, false) == null) {
