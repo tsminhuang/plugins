@@ -804,13 +804,21 @@ fn hasTone(s: []const u8) bool {
 /// `prosody.py:15-18`: the symbols that can be a syllable nucleus, from the phone vocabulary.
 pub fn vowelSet(a: std.mem.Allocator, vocab: []const []const u8) Error![]const []const u8 {
     var bases: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (bases.items) |b| a.free(b);
+        bases.deinit(a);
+    }
     for (vocab) |s| {
         if (!hasTone(s)) continue;
-        try bases.append(a, try stripTone(a, s));
+        const base = try stripTone(a, s);
+        errdefer a.free(base);
+        try bases.append(a, base);
     }
     var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(a);
     for (vocab) |s| {
         const st = try stripTone(a, s);
+        defer a.free(st);
         for (bases.items) |b| if (std.mem.eql(u8, b, st)) {
             try out.append(a, s);
             break;
