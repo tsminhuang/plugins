@@ -525,9 +525,21 @@ pub fn caps(_: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     out.* = .{ .routes = .{ .speech = true } };
 }
 
+/// The structures a load keeps above the pack's files, measured on the real pack (`/tmp/bm/v2/pack`,
+/// 4,791,630,386 B of files): a release build that calls `plugin.table.load`, evaluates every weight with
+/// `ops.touch`, and reads `getrusage(RUSAGE_SELF).maxrss` (Darwin, bytes) reached 3,995,222,016 B with every tensor
+/// resident and 2,669,674,496 B without evaluating one, so the files cover both and this term is headroom; the same
+/// probe with the earlier G2P reader (which copied the 38,615,011 B `model.fst` and the 5,137,194 B word table rather
+/// than mapping them) reached 4,977,836,032..4,978,459,968 B, 186,205,646..186,828,238 B above the files (Apple
+/// M1 Max, 64 GiB, macOS 26.6.1, 2026-12-13). 224 MiB is the upper bound over those measurements: what sits above the
+/// files is the tokenizer's parsed form (23,521,340 B for a 9,356,673 B `tokenizer.json`), the sheet's `content.xml`
+/// (70,267,959 B from a 4,473,888 B `.ods`), the segmenter's and the G2P table's indexes, and the symbol maps.
+pub const structures: u64 = 224 << 20;
+
 /// Every file the pack keeps, walked recursively: the weight files, the tokenizer and the two configs, the campplus
 /// sidecar, and every table under `tables/` at any depth (`tables/pkuseg/seg/weights.bin` is three folders down,
-/// `pkuseg.zig:652-677`). A walk, not a list of names, so a converter that adds a shard is still billed.
+/// `pkuseg.zig:652-677`), plus `structures`. A walk, not a list of names, so a converter that adds a shard is still
+/// billed.
 pub fn billLoad(dir: *const abi.PackDir, _: *const abi.Machine) callconv(.c) u64 {
     var total: u64 = 0;
     walk(dir, "", 0, &total) catch |err| {
@@ -537,7 +549,7 @@ pub fn billLoad(dir: *const abi.PackDir, _: *const abi.Machine) callconv(.c) u64
         kit.log.err("[tts_bluemagpie_v2] bill_load: {s}", .{@errorName(err)});
         return std.math.maxInt(u64);
     };
-    return total;
+    return total +| structures;
 }
 
 pub const Listing = error{
@@ -850,7 +862,7 @@ test "tts_bluemagpie_v2 config: the load bill walks every folder, so a nested ta
     var mem: kit.sdk.fixture.MemDir = undefined;
     const dir = memPack(&files, &mem);
     var machine: abi.Machine = .{};
-    try testing.expectEqual(@as(u64, 100 + minimal.len + 10 + 1000 + 500 + 50), billLoad(&dir, &machine));
+    try testing.expectEqual(@as(u64, 100 + minimal.len + 10 + 1000 + 500 + 50) + structures, billLoad(&dir, &machine));
 }
 
 test "tts_bluemagpie_v2 config: a folder whose listing the reader cannot hold is refused, never billed at zero" {
