@@ -94,9 +94,11 @@ const Engine = struct {
     tl: taiwanese.Frontend,
     g2p: g2p_zh.Table,
     render: engine.Engine,
-    /// The pack the host handed `load`, valid for the engine's lifetime (`abi/media.zig:107`): the request bill reads
-    /// the pack's own widths through it, and `step` refuses against it without trusting the request body.
-    dir: *const abi.PackDir,
+    /// The pack's own widths, copied out of the parsed `config.json` at load: the request bill sizes its condition and
+    /// flow terms from them. Values, not the pack directory: `LoadCtx` is valid during `load` only
+    /// (`abi/media.zig:66`), and a `PackDir` kept past it is the host's dead memory (SIGBUS on the first request).
+    score_width: u32,
+    flow_width: u32,
 
     /// The body's scratch (`request.Body.text` points into it) and the last request's WAV, valid until the next step.
     scratch: []u8,
@@ -257,46 +259,65 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
 /// such pointers (the render stack, the front end's ports, the speaker encoder's map), and every request of a
 /// ReleaseFast build then read a dead frame while Debug survived by luck. Every field is read by value and a
 /// pointer is followed two levels deep; the host's own frames are above the load's frame and are not looked at.
-fn assertOutsideTheLoadStack(comptime T: type, ptr: *const T, stack_top: usize, hops: usize) void {
-    const dead_below = @frameAddress() -| (1 << 20);
+/// A byte range a kept pointer may not fall in: the load's dead stack, and the load context and its own bytes.
+const DeadRange = struct { lo: usize, hi: usize };
+
+fn inDead(addr: usize, stack_top: usize, dead: []const DeadRange) bool {
+    const dead_below = stack_top -| (1 << 20);
+    if (addr >= dead_below and addr < stack_top) return true;
+    for (dead) |r| if (addr >= r.lo and addr < r.hi) return true;
+    return false;
+}
+
+/// Debug-only, and testable: the first address the walk finds inside a dead range, or null. `assertOutsideTheLoadStack`
+/// is the panic around it.
+fn deadAt(comptime T: type, ptr: *const T, stack_top: usize, hops: usize, dead: []const DeadRange) ?usize {
     switch (@typeInfo(T)) {
         .pointer => |p| {
-            if (p.size == .one and @typeInfo(p.child) == .@"fn") return;
+            if (p.size == .one and @typeInfo(p.child) == .@"fn") return null;
             const addr = if (p.size == .slice) @intFromPtr(ptr.*.ptr) else @intFromPtr(ptr.*);
-            if (addr >= dead_below and addr < stack_top) deadFrame(T);
+            if (inDead(addr, stack_top, dead)) return addr;
             const follow = hops != 0 and p.size == .one and switch (@typeInfo(p.child)) {
                 .@"struct", .@"union", .array, .optional, .error_union => true,
                 else => false,
             };
-            if (follow) return assertOutsideTheLoadStack(p.child, ptr.*, stack_top, hops - 1);
+            if (follow) return deadAt(p.child, ptr.*, stack_top, hops - 1, dead);
             if (p.size == .slice and ptr.*.len != 0) {
-                if (comptime holdsPointers(p.child)) for (ptr.*) |*el| assertOutsideTheLoadStack(p.child, el, stack_top, hops);
+                if (comptime holdsPointers(p.child)) for (ptr.*) |*el| if (deadAt(p.child, el, stack_top, hops, dead)) |bad| return bad;
             }
         },
         .array => |a| if (comptime holdsPointers(a.child)) {
-            for (ptr) |*el| assertOutsideTheLoadStack(a.child, el, stack_top, hops);
+            for (ptr) |*el| if (deadAt(a.child, el, stack_top, hops, dead)) |bad| return bad;
         },
         .optional => |o| if (comptime holdsPointers(o.child)) {
-            if (ptr.*) |*some| assertOutsideTheLoadStack(o.child, some, stack_top, hops);
+            if (ptr.*) |*some| if (deadAt(o.child, some, stack_top, hops, dead)) |bad| return bad;
         },
         .@"struct" => |s| {
             inline for (s.field_names, s.field_types, s.field_attrs) |name, ft, attrs| {
-                if (!attrs.@"comptime" and comptime holdsPointers(ft)) assertOutsideTheLoadStack(ft, &@field(ptr.*, name), stack_top, hops);
+                if (!attrs.@"comptime" and comptime holdsPointers(ft)) if (deadAt(ft, &@field(ptr.*, name), stack_top, hops, dead)) |bad| return bad;
             }
         },
         .@"union" => |u| if (u.tag_type != null) {
             switch (ptr.*) {
-                inline else => |*active| assertOutsideTheLoadStack(@TypeOf(active.*), active, stack_top, hops),
+                inline else => |*active| return deadAt(@TypeOf(active.*), active, stack_top, hops, dead),
             }
         },
         .error_union => |e| if (comptime holdsPointers(e.payload)) {
-            if (ptr.*) |*ok| assertOutsideTheLoadStack(e.payload, ok, stack_top, hops) else |_| {}
+            if (ptr.*) |*ok| {
+                if (deadAt(e.payload, ok, stack_top, hops, dead)) |bad| return bad;
+            } else |_| {}
         },
         else => {},
     }
+    return null;
 }
 
-fn deadFrame(comptime T: type) noreturn {
+fn assertOutsideTheLoadStack(comptime T: type, ptr: *const T, stack_top: usize, hops: usize, dead: []const DeadRange) void {
+    if (deadAt(T, ptr, stack_top, hops, dead)) |addr| deadFrame(T, addr);
+}
+
+fn deadFrame(comptime T: type, addr: usize) noreturn {
+    std.debug.print("[tts_bluemagpie_v2] a pointer held by {s} points into the load's dead memory at 0x{x}\n", .{ @typeName(T), addr });
     @panic("tts_bluemagpie_v2: a pointer held by " ++ @typeName(T) ++ " points into the load's dead frame");
 }
 
@@ -527,7 +548,8 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
         .tl = tl,
         .g2p = g2p,
         .render = undefined,
-        .dir = ctx.dir,
+        .score_width = cfg.geometry.score_width,
+        .flow_width = cfg.geometry.flow_width,
         .scratch = scratch,
         .wav = .empty,
     };
@@ -569,7 +591,22 @@ fn loadPack(a: std.mem.Allocator, ctx: *const abi.LoadCtx) LoadError!*Engine {
     config.checkGeometry(e.cfg.geometry, @intCast(e.render.stack.width()), @intCast(e.render.flow_geo.width), &diag, a) catch |err| {
         log.err("[tts_bluemagpie_v2] pack: {s} ({s})", .{ diag.message, @errorName(err) });
     };
-    if (std.debug.runtime_safety) assertOutsideTheLoadStack(Engine, e, @frameAddress(), 2);
+    if (std.debug.runtime_safety) {
+        // The load context and everything it names die with `load` (`abi/media.zig:66`); a pointer into any of them is
+        // the SIGBUS the server hit on its first request. `Engine.dir` held exactly that.
+        var dead: [4]DeadRange = undefined;
+        var n: usize = 0;
+        dead[n] = .{ .lo = @intFromPtr(ctx), .hi = @intFromPtr(ctx) + @sizeOf(abi.LoadCtx) };
+        n += 1;
+        dead[n] = .{ .lo = @intFromPtr(ctx.dir), .hi = @intFromPtr(ctx.dir) + @sizeOf(abi.PackDir) };
+        n += 1;
+        for ([_][]const u8{ ctx.model_dir.slice(), ctx.settings_json.slice() }) |bytes| {
+            if (bytes.len == 0 or n == dead.len) continue;
+            dead[n] = .{ .lo = @intFromPtr(bytes.ptr), .hi = @intFromPtr(bytes.ptr) + bytes.len };
+            n += 1;
+        }
+        assertOutsideTheLoadStack(Engine, e, @frameAddress(), 2, dead[0..n]);
+    }
     log.info("[tts_bluemagpie_v2] loaded: {d} renderer rows, {d} timing rows, {d} vowels", .{ vocab.renderer.count(), vocab.timing.count(), vowels.len });
     return e;
 }
@@ -679,7 +716,7 @@ fn step(env: *anyopaque, req: *const abi.Request, progress: *const abi.Progress)
     if (req.machine) |m| {
         const grant = config.grant(m);
         if (grant != 0) {
-            const need = config.billRequest(e.dir, m, abi.Str.of(req.body.slice()));
+            const need = config.billRequestBody(e.score_width, e.flow_width, abi.Str.of(req.body.slice()));
             if (need > grant) {
                 log.err("[tts_bluemagpie_v2] request: needs {d} B, the machine grants {d} B", .{ need, grant });
                 return req.refuseFmt(.unsupported, "the request is past this machine's memory", "this request would need {d} bytes at its peak; this machine can take {d}", .{ need, grant });
@@ -1014,4 +1051,23 @@ test "tts_bluemagpie_v2 plugin: the render stack points into the engine, never i
     // The front end's two ports (`frontend.zig:492-501`): heap boxes, because `loadMandarin` keeps the addresses.
     try testing.expectEqual(@intFromPtr(e.segmenter), @intFromPtr(e.zh.ctx.segmenter));
     try testing.expectEqual(@intFromPtr(e.lex), @intFromPtr(e.zh.ctx.english.?));
+}
+
+test "tts_bluemagpie_v2 plugin: the walk finds a pointer into the load context, not a heap box" {
+    // `Engine.dir` held `ctx.dir`, whose memory the host reuses once `load` returns (`abi/media.zig:66`): the server
+    // died with SIGBUS reading `config.json` through it on the first request. The ranges the walk now takes cover the
+    // context itself and what it names; `stack_top: 0` switches its own dead-frame range off, so this test is about
+    // those ranges alone.
+    const Hold = struct { p: *const u8, n: usize };
+    var context_bytes: [@sizeOf(abi.LoadCtx)]u8 = undefined;
+    const dead = [_]DeadRange{.{ .lo = @intFromPtr(&context_bytes), .hi = @intFromPtr(&context_bytes) + context_bytes.len }};
+    var held = Hold{ .p = @ptrCast(&context_bytes), .n = 1 };
+    try testing.expectEqual(@intFromPtr(&context_bytes), deadAt(Hold, &held, 0, 2, &dead).?);
+    // The load's own stack range still works when it is on.
+    try testing.expectEqual(@intFromPtr(&context_bytes), deadAt(Hold, &held, @frameAddress(), 2, &.{}).?);
+    // A heap box the engine owns is not dead.
+    const box = try testing.allocator.create(u8);
+    defer testing.allocator.destroy(box);
+    held = .{ .p = box, .n = 1 };
+    try testing.expectEqual(@as(?usize, null), deadAt(Hold, &held, @frameAddress(), 2, &dead));
 }

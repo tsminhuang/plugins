@@ -699,6 +699,16 @@ pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, body: abi.Str
     return requestBill(hints(dir, body.slice()));
 }
 
+/// The bill `step` computes: the body's numbers and the two widths the engine kept at load, no directory. A request
+/// body reaches this on every call, and the load context that a directory would come from is dead (`abi/media.zig:66`);
+/// the request's own `dir` (`abi/media.zig:105`) is not read here because nothing else in it is needed.
+pub fn billRequestBody(score_width: u32, flow_width: u32, body: abi.Str) u64 {
+    var h = hintsBody(body.slice());
+    h.score_width = score_width;
+    h.flow_width = flow_width;
+    return requestBill(h);
+}
+
 const Hints = struct {
     text_cp: u64 = 0,
     desc_cp: u64 = 0,
@@ -709,7 +719,9 @@ const Hints = struct {
     flow_width: u32 = 1024,
 };
 
-fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
+/// The body's own numbers. No pack, no directory: `step` calls this at request time, and the load context it would
+/// otherwise read through is dead by then (`abi/media.zig:66`).
+fn hintsBody(body: []const u8) Hints {
     var buf: [64 << 10]u8 = undefined;
     const lim = request.Limits{};
     // A body that does not parse is reserved at the caps' maxima, one code point per chunk: the host reserves
@@ -725,8 +737,14 @@ fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
     // Every chunk holds at least one code point, so a text of `n` is at most `n` chunks; `max_chars` is where the
     // front end aims, so `2n/m+1` bounds the chunks an unprotected text makes.
     h.chunks = @min(2 * h.text_cp / @max(1, h.max_chars) + 1, 4096);
-    // The pack's widths, for the condition and flow terms: the converter reads them off the checkpoints, and
-    // `plugin.zig` refuses a pack whose weights disagree.
+    return h;
+}
+
+/// `hintsBody` plus the pack's own widths, for the condition and flow terms: the converter reads them off the
+/// checkpoints, and `plugin.zig` refuses a pack whose weights disagree. The host calls this with a directory of its
+/// own while it reserves, so this path may read; the engine's request path may not (`billRequestBody`).
+fn hints(dir: *const abi.PackDir, body: []const u8) Hints {
+    var h = hintsBody(body);
     var cbuf: [64 << 10]u8 = undefined;
     var why: abi.Verdict = .{};
     if (dir.readFile("config.json", &cbuf, &why)) |json| {
