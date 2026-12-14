@@ -15,6 +15,7 @@ pub const claims = kit.sdk.mediaClaimsByType(&model_types);
 comptime {
     _ = @import("fixture.zig");
     _ = @import("request.zig");
+    _ = @import("decode_plan.zig");
 }
 
 pub const sample_rate = 16000;

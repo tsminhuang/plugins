@@ -1,6 +1,9 @@
-//! The root of the live tests: importing a file here runs its `test "tts_bluemagpie_v2 <module>: ..."` blocks
-//! in zig-out/bin/live-test. MLX-free tests stay in the files themselves and run with `zig build test`.
+//! The root of the tests on the device: importing a file here runs its `test "tts_bluemagpie_v2 <module>: ..."`
+//! blocks in zig-out/bin/live-test, each one reading the fixture its `BLUEMAGPIE_V2_<MODULE>_FIXTURE` names.
+//! MLX-free tests live in files that do not reach MLX (the reader in `fixture.zig`, `request.zig`, the plans in
+//! `*_plan.zig`) and run with `zig build test`; this binary runs those too.
 
 comptime {
     _ = @import("ops.zig");
+    _ = @import("decode.zig");
 }
