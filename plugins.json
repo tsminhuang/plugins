@@ -217,6 +217,17 @@
       "homepage": "https://huggingface.co/torchcast-ai/torchcast-decision-4b"
     },
     {
+      "name": "tts_bluemagpie_v2",
+      "title": "BlueMagpie TTS V2",
+      "kind": "media",
+      "version": "0.1.0",
+      "summary": "BlueMagpie-TTS V2 speech at 16 kHz: a frozen Barbet text encoder, a timing plan on a 10 ms grid, an 8-step flow renderer and an iSTFT decoder.",
+      "models": [],
+      "requires_mlx_serve": ">=26.11.4",
+      "fixture": "none",
+      "homepage": "https://github.com/OpenFormosa/BlueMagpie-TTS-v2"
+    },
+    {
       "name": "tts_indextts25",
       "title": "IndexTTS 2.5 - Text to Speech",
       "kind": "media",
