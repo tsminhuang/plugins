@@ -1067,7 +1067,10 @@ const Ctx = struct {
     worst: f32 = 0,
     bad: usize = 0,
     /// True when the voice is the prior's: its 32-step sampler runs in float32 on another backend, so the speaker
-    /// vector it yields differs in its last bits and the flow's classifier-free guidance carries that through.
+    /// vector it yields differs in its last bits and the flow's classifier-free guidance carries that through. On the
+    /// random-weight fixture the reference's own noise (`fixtures_rng.py`) and this host's agree to one f32 ulp of
+    /// `log`/`cos`/`sin`, and the prior plus the flow amplify that to 6.2e-3 in the latent and 2.2e-4 in the waveform
+    /// (measured 2026-12-14); the released checkpoint's fixture, whose weights are the trained ones, stays at 3.4e-5.
     loose: bool = false,
     /// True for the released checkpoint's fixture. Its flow reads the recording condition (`engine.py:783-785`), a
     /// per-frame global term: the sampler's latent then agrees to ~8.7e-6 and the decoder's twelve blocks turn that
@@ -1154,20 +1157,20 @@ fn onTrace(ctx: ?*anyopaque, trace: Trace) Error!void {
                 .latent => "latent",
                 .decoded => "decoded",
             };
-            const wave: f32 = if (self.loose or self.checkpoint) 2e-4 else 5e-5;
+            const wave: f32 = if (self.loose) 4e-4 else if (self.checkpoint) 2e-4 else 5e-5;
             const bound: f32 = switch (dev.stage) {
                 .uncond_hard, .uncond_context => 0,
                 .tail => 1e-6,
                 .noise => 2e-6,
                 .decoded => wave,
-                .latent => if (self.loose) 5e-3 else 5e-5,
-                else => if (self.loose) 2e-4 else 5e-5,
+                .latent => if (self.loose) 1e-2 else 5e-5,
+                else => if (self.loose) 4e-4 else 5e-5,
             };
             try self.cmp(try jfield(e, key), host, key, bound);
         },
         .chunk => |y| {
             const e = try self.current();
-            try self.cmp(try jfield(e, "chunk"), y, "chunk", if (self.loose or self.checkpoint) 2e-4 else 5e-5);
+            try self.cmp(try jfield(e, "chunk"), y, "chunk", if (self.loose) 4e-4 else if (self.checkpoint) 2e-4 else 5e-5);
             try self.chunk_waves.append(self.a, try self.a.dupe(f32, y));
             self.chunk += 1;
         },
@@ -1362,12 +1365,12 @@ test "tts_bluemagpie_v2 engine: the composition matches torch" {
         var cursor: usize = 0;
         for (chunks, ctx.chunk_waves.items) |c, yw| cursor = try plan.place(a, &assembled, cursor, yw, if (c.first) c.start else null);
         try plan.finish(a, &assembled, cursor, if (body.duration) |d| @as(f64, @floatCast(d)) else null);
-        try ctx.cmp(try jfield(case, "out_before_watermark"), assembled.items, "assembled", if (ctx.loose or ctx.checkpoint) 2e-4 else 5e-5);
+        try ctx.cmp(try jfield(case, "out_before_watermark"), assembled.items, "assembled", if (ctx.loose) 4e-4 else if (ctx.checkpoint) 2e-4 else 5e-5);
         // the engine's own waveform, watermark included, is the fixture's `out`
-        try ctx.cmp(try jfield(case, "out"), out.items, "out", if (ctx.loose or ctx.checkpoint) 2e-4 else 5e-5);
+        try ctx.cmp(try jfield(case, "out"), out.items, "out", if (ctx.loose) 4e-4 else if (ctx.checkpoint) 2e-4 else 5e-5);
         std.debug.print("[engine] {s} out {d} samples\n", .{ name, res.samples });
         try testing.expectEqual(@as(usize, 0), ctx.bad);
-        const overall: f32 = if (ctx.loose) 5e-3 else if (ctx.checkpoint) 2e-4 else 5e-5;
+        const overall: f32 = if (ctx.loose) 1e-2 else if (ctx.checkpoint) 2e-4 else 5e-5;
         try testing.expect(ctx.worst <= overall);
     }
 

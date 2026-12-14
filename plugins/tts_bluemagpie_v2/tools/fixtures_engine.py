@@ -25,9 +25,10 @@ Every number is the reference's own code at `458703a485`:
     CausalVocosDecoder                                                decoder/model.py:68-96
     AudioSeal.get_watermark                                           renderer-v5/watermark.py:31-48
 
-The noise is the Zig generator's stream, mirrored here bit for bit (`engine_plan.zig`): PCG64 XSL RR 128/64 seeded
-through SplitMix64, normal by Box-Muller from two 53-bit uniforms. The reference sampler consumes exactly those
-tensors, so the live test compares the engine's draws with the same numbers the reference ran on.
+Every noise tensor is torch's own draw from a fresh `torch.Generator(device='cpu').manual_seed(seed)`, the call the
+reference makes (`engine.py:283,861,876,879,915`, `voice_prior.py:63-64`); the plugin's `engine_plan.Rng` reproduces
+that stream (`tools/fixtures_rng.py` pins it). The sampled timing model's noise is the reference's `timing_flow.py:64`
+draw (`engine.py:725`).
 
     BLUEMAGPIE_V2_ENGINE_FIXTURE=<out>/engine.json
 """
@@ -81,49 +82,9 @@ ELASTICITY = {"zh_001": 1.3, "zh_002": 0.9, "en_AA": 1.1, "en_IY": 0.7, "nan_u00
 FLOW_NOISE_SCALE = 1.0   # engine.py:219
 
 
-# ── the seeded stream, mirrored from engine_plan.zig ──
+# ── the reference's seed derivations (`engine.py:283,725,1053`) ──
 
-MULT = 47026247687942121848144207491837523525
-MASK128 = (1 << 128) - 1
 MASK64 = (1 << 64) - 1
-
-
-def _splitmix64(x: int) -> int:
-    z = (x + 0x9E3779B97F4A7C15) & MASK64
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
-    return z ^ (z >> 31)
-
-
-class Rng:
-    def __init__(self, seed: int):
-        lo = _splitmix64(seed ^ 0xD1B54A32D192ED03)
-        hi = _splitmix64((seed + 0x8CB92BA72F3D8DD7) & MASK64)
-        ilo = _splitmix64((seed + 0xA0761D6478BD642F) & MASK64)
-        ihi = _splitmix64(seed ^ 0xE7037ED1A0B428DB)
-        self.state = (hi << 64) | lo
-        self.inc = ((ihi << 64) | ilo) | 1
-        self.next_u64()
-
-    def next_u64(self) -> int:
-        old = self.state
-        self.state = (old * MULT + self.inc) & MASK128
-        high = old >> 64
-        rot = old >> 122
-        return ((high >> rot) | (high << ((64 - rot) & 63))) & MASK64
-
-    def uniform(self) -> float:
-        return ((self.next_u64() >> 11) + 0.5) * 2.0**-53
-
-    def normal(self) -> float:
-        u1, u2 = self.uniform(), self.uniform()
-        return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
-
-    def normal_array(self, shape):
-        n = int(np.prod(shape))
-        values = [self.normal() for _ in range(n)]
-        return np.asarray(values, np.float32).reshape(shape)
-
 
 def seed_flow(seed: int, chunk: int) -> int:
     return (seed + 7919 * chunk) & MASK64
@@ -267,10 +228,12 @@ def flow_module(FlowV6f):
     flow = FlowV6f(latent_dim=32, width=FLOW_WIDTH, depth=FLOW_DEPTH, condition_dim=COND,
                    identity_dim=192, history_frames=32, history_injection="late")
     with torch.no_grad():
-        # `enable_rec` (`model_v6.py:49-57`) is what makes the release's renderer a `FlowV6f` on a pack with
-        # `flow.rec_in.*`: mean 0 and sd 1 here, so the preset's own values are what the model reads (the release's
-        # per-column statistics come from its training data, not the bundle).
-        enable_rec(flow, mean=[0.0] * len(REC_COLUMNS), sd=[1.0] * len(REC_COLUMNS))
+        # `enable_rec` (`model_v6.py:49-57`) switches `system.flow` and hands the system back; mean 0 and sd 1 here,
+        # so the preset's own values are what the model reads (the release's per-column statistics come from its
+        # training data, not the bundle).
+        holder = types.SimpleNamespace(flow=flow)
+        enable_rec(holder, mean=[0.0] * len(REC_COLUMNS), sd=[1.0] * len(REC_COLUMNS))
+        flow = holder.flow
         # The zero-initialised projections, redrawn as the trained file has them (`cond_blocks`, `rec_in[-1]`).
         for layer in flow.cond_blocks:
             nn.init.normal_(layer.weight, std=0.02)
@@ -356,7 +319,7 @@ class Composer:
             dur = dur_t[0].numpy()
             pause = pause_t[0].numpy()
         else:
-            noise = Rng(seed_timing(text)).normal_array((1, n_pos, 2))
+            noise = torch.randn((1, n_pos, 2), generator=torch.Generator().manual_seed(seed_timing(text))).numpy()
             x = torch.as_tensor(noise * 0.8)
             steps = 16
             with torch.no_grad():
@@ -605,9 +568,6 @@ def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path, bundle: Path
     add("pair", dict(seed=7, steps=8, cfg=3.0, rate=1.0, tail="1.0:0.2", end_pause=0.3, duration=None, fit="auto"),
         "none", [chunk_case(text_b, 0), dict(chunk_case(text_a, 0), first=False)])
 
-    rng_cases = [{"seed": s, "count": 400, "normal": Rng(s).normal_array(400).tolist()} for s in
-                 (0, 7, 12345, seed_prior(5), seed_timing("aa, bb. cc"))]
-
     out_cases = []
     for case in cases:
         body = case["body"]
@@ -622,7 +582,7 @@ def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path, bundle: Path
         prior_emb = None
         if case["voice"] == "prior":
             style, mask = style_of(states[plain], case["chunks"][0]["shift"])
-            x0 = torch.as_tensor(Rng(seed_prior(body["seed"])).normal_array((1, 192)) * 0.6)
+            x0 = torch.randn((1, 192), generator=torch.Generator().manual_seed(seed_prior(body["seed"]))) * 0.6
             has = torch.full((1,), mask)
             x = x0
             with torch.no_grad():
@@ -662,7 +622,7 @@ def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path, bundle: Path
             c0 = case["chunks"][0]
             style, mask = style_of(states[plain], c0["shift"])
             plan0 = composer.plan(c0, None, style, mask, knobs["rate"], None, totals[0])
-            z0 = torch.as_tensor(Rng(seed_flow(body["seed"], 0)).normal_array((1, plan0["ticks"] // 2, 32)))
+            z0 = torch.randn((1, plan0["ticks"] // 2, 32), generator=torch.Generator().manual_seed(seed_flow(body["seed"], 0)))
             y0, _ = composer.render_chunk(c0, None, style, mask, dict(knobs, tail=None), plan0, z0 * 1.0)
             emb = torch.as_tensor(anchor_embedding(y0))[None]
 
@@ -674,7 +634,7 @@ def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path, bundle: Path
             style, mask = style_of(states[plain], c["shift"])
             plan = composer.plan(c, emb, style, mask, knobs["rate"], end_ticks, totals[k])
             T = plan["ticks"] // 2
-            z0 = torch.as_tensor(Rng(seed_flow(body["seed"], k)).normal_array((1, T, 32)))
+            z0 = torch.randn((1, T, 32), generator=torch.Generator().manual_seed(seed_flow(body["seed"], k)))
             valid = torch.ones(1, T, dtype=torch.bool)
             z0 = z0 * valid[..., None] * FLOW_NOISE_SCALE
             y, stages = composer.render_chunk(c, emb, style, mask, knobs, plan, z0)
@@ -789,7 +749,6 @@ def main(out: Path, repo: Path, barbet_fixture: Path, plugin: Path, bundle: Path
         "timing_vocab": VOCAB,
         "elasticity": ELASTICITY,
         "states": {name: v["hidden"] for name, v in barbet["states"].items()},
-        "rng": {"cases": rng_cases},
         "assemble": assemble,
         "fade": {"cases": fade_cases},
         "knobs": {"cases": knobs_cases},
@@ -926,7 +885,7 @@ def real(out: Path, repo: Path, bundle: Path, weights: Path, plugin: Path) -> No
     knobs = dict(steps=2, cfg=2.5, rate=1.0, tail=None, end_pause=0.3)
     p = composer.plan(chunk, None, torch.zeros(1, 2, STATE), False, knobs["rate"], 30, None)
     T = p["ticks"] // 2
-    z0 = torch.as_tensor(Rng(seed_flow(0, 0)).normal_array((1, T, 32)))
+    z0 = torch.randn((1, T, 32), generator=torch.Generator().manual_seed(seed_flow(0, 0)))
     y, stages = composer.render_chunk(chunk, None, torch.zeros(1, 2, STATE), False, knobs, p, z0 * 1.0)
     stages.update(dur=p["dur"].tolist(), pause=p["pause"].tolist(), stress=p["stress"].tolist(),
                   ticks=p["ticks"], fade=p["fade"], z0=z0[0].numpy())
@@ -954,9 +913,7 @@ def real(out: Path, repo: Path, bundle: Path, weights: Path, plugin: Path) -> No
     out.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(out / "engine.safetensors"))
 
-    # The host-side sections (seeded stream, assembly, fades, knobs), the same rules the MLX-free replay reads.
-    rng_cases = [{"seed": sd, "count": 400, "normal": Rng(sd).normal_array(400).tolist()}
-                 for sd in (0, 7, 12345, seed_prior(0), seed_timing(sentence))]
+    # The host-side sections (assembly, fades, knobs), the same rules the MLX-free replay reads.
     g = torch.Generator().manual_seed(SEED + 9)
     assemble = {"cases": [
         {"name": "append", "chunks": [{"wav": (0.1 * torch.randn(50, generator=g)).tolist(), "start": None},
@@ -1023,7 +980,6 @@ def real(out: Path, repo: Path, bundle: Path, weights: Path, plugin: Path) -> No
         "timing_vocab": tvocab,
         "elasticity": elasticity,
         "states": {sentence: hidden.tolist()},
-        "rng": {"cases": rng_cases},
         "assemble": assemble,
         "fade": {"cases": fade_cases},
         "knobs": {"cases": knobs_cases},
