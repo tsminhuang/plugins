@@ -198,28 +198,55 @@ pub const Totals = struct {
     }
 };
 
+/// `_layout`'s segment (`engine.py:981-987`); the cue segments carry no `fill`, the leading one does when the
+/// request gave a plain `duration` (`engine.py:987`).
+pub const Segment = struct { start: ?f64 = null, window: ?f64 = null, fill: bool = false };
+
 pub fn totals(a: Allocator, naturals: []const i64, window_seconds: ?f64, fill_window: bool, fit: Fit) Error!Totals {
+    const seg = [_]Segment{.{ .window = window_seconds, .fill = fill_window }};
+    const seg_of = try a.alloc(usize, naturals.len);
+    defer a.free(seg_of);
+    @memset(seg_of, 0);
+    return segmentTotals(a, naturals, seg_of, &seg, fit);
+}
+
+/// The per-chunk totals of every segment (`engine.py:988-1002`): a segment whose natural length exceeds its window,
+/// or one the request fills, takes the window, split over its chunks by natural share (all but the last on an even
+/// tick, the last taking the remainder); every other segment leaves its chunks at their natural length.
+pub fn segmentTotals(a: Allocator, naturals: []const i64, seg_of: []const usize, segments: []const Segment, fit: Fit) Error!Totals {
+    if (naturals.len != seg_of.len) return error.BadSteps;
     const values = try a.alloc(?i64, naturals.len);
     errdefer a.free(values);
     @memset(values, null);
-    const seconds = window_seconds orelse return .{ .values = values, .a = a };
-    if (naturals.len == 0) return .{ .values = values, .a = a };
-    const w: i64 = @intFromFloat(timing_plan.roundEven(seconds * 100.0));
-    const mode: Fit = if (fill_window and fit == .auto) .fill else fit;
-    var nat_sum: i64 = 0;
-    for (naturals) |n| nat_sum += n;
-    const nat: f64 = @floatFromInt(nat_sum);
-    const wf: f64 = @floatFromInt(w);
-    const take = nat_sum > w or mode == .fill or (mode == .auto and nat >= 0.8 * wf);
-    if (!take) return .{ .values = values, .a = a };
-    var left = w - @mod(w, 2);
-    for (naturals, 0..) |n, k| {
-        const total: i64 = if (k + 1 == naturals.len) left else blk: {
-            const share = timing_plan.roundEven(wf * @as(f64, @floatFromInt(n)) / nat / 2.0);
-            break :blk @as(i64, @intFromFloat(share)) * 2;
+    for (segments, 0..) |seg, j| {
+        const w_sec = seg.window orelse continue;
+        var nat_sum: i64 = 0;
+        var any = false;
+        for (naturals, seg_of) |n, sj| if (sj == j) {
+            nat_sum += n;
+            any = true;
         };
-        values[k] = total;
-        left -= total;
+        if (!any) continue;
+        const w: i64 = @intFromFloat(timing_plan.roundEven(w_sec * 100.0));
+        const mode: Fit = if (seg.fill and fit == .auto) .fill else fit;
+        const nat: f64 = @floatFromInt(nat_sum);
+        const wf: f64 = @floatFromInt(w);
+        const take = nat_sum > w or mode == .fill or (mode == .auto and nat >= 0.8 * wf);
+        if (!take) continue;
+        var left = w - @mod(w, 2);
+        var last: ?usize = null;
+        for (seg_of, 0..) |sj, k| if (sj == j) {
+            last = k;
+        };
+        for (naturals, seg_of, 0..) |n, sj, k| {
+            if (sj != j) continue;
+            const total: i64 = if (k == last.?) left else blk: {
+                const share = timing_plan.roundEven(wf * @as(f64, @floatFromInt(n)) / nat / 2.0);
+                break :blk @as(i64, @intFromFloat(share)) * 2;
+            };
+            values[k] = total;
+            left -= total;
+        }
     }
     return .{ .values = values, .a = a };
 }
@@ -362,6 +389,12 @@ pub const Chunk = struct {
     start: ?f64 = null,
     /// Whether the chunk starts a segment (`engine.py:1004`); with one segment only chunk 0 does.
     first: bool = true,
+    /// The segment the chunk belongs to (`engine.py:997`), indexing the request's segment list.
+    seg: usize = 0,
+    /// The segment's window in seconds (`engine.py:981-987`), null when the time line is unknown.
+    window: ?f64 = null,
+    /// Whether the segment was opened by a plain `duration` and fills it (`engine.py:987`).
+    fill: bool = false,
 };
 
 /// Refuse a request the models cannot be run on, by name (`CLAUDE.md` rule 6), before any device work.

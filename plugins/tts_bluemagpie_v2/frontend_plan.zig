@@ -174,7 +174,9 @@ pub const Layout = struct {
     /// `duration` window is `plan.totals`' one segment).
     segments: []Segment,
 
-    pub const Segment = struct { start: ?f64, window: ?f64 };
+    /// `_layout`'s segment: where it starts, its window in seconds, and whether a plain `duration` fills it
+    /// (`engine.py:987-1002`: `fill = not cues and duration is not None`, on the leading segment only).
+    pub const Segment = struct { start: ?f64, window: ?f64, fill: bool = false };
 
     pub fn deinit(self: *Layout) void {
         self.arena.deinit();
@@ -277,7 +279,7 @@ pub fn layout(
     if (anchors.len == 0 or anchors[0].pos > cuts[0].a) {
         const start: ?f64 = if (duration != null or anchors.len > 0) 0.0 else null;
         const window: ?f64 = if (anchors.len > 0) anchors[0].start else duration;
-        try segs.insert(aa, 0, .{ .start = start, .window = window });
+        try segs.insert(aa, 0, .{ .start = start, .window = window, .fill = anchors.len == 0 and duration != null });
         try seg_pos.insert(aa, 0, 0);
     }
     if (segs.items.len == 0) {

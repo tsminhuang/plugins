@@ -290,7 +290,6 @@ pub const Engine = struct {
             return err;
         };
         const knobs = Knobs.of(body);
-        const end_ticks = knobs.endTicks();
         const total = @as(u32, @intCast(chunks.len)) * 3 + 2;
 
         var max_l: usize = 0;
@@ -348,64 +347,35 @@ pub const Engine = struct {
         if (emb) |e| emb_dev = try g.fromSlice(f32, &e, &.{ 1, 192 });
         const emb_mask = if (emb_dev != null) try g.ones(&.{1}, .float32) else try g.zeros(&.{1}, .float32);
 
-        // ── `_layout`'s window needs every chunk's natural length first (`engine.py:988-1002`) ──
-        const naturals = try self.a.alloc(i64, chunks.len);
-        defer self.a.free(naturals);
-        @memset(naturals, 0);
-        var natural_plans = try self.a.alloc(?ChunkPlan, chunks.len);
-        defer self.a.free(natural_plans);
-        @memset(natural_plans, null);
-        defer for (natural_plans) |cp| if (cp) |c| {
-            var q = c;
-            q.deinit();
-        };
-        if (knobs.duration != null) {
-            for (chunks, 0..) |c, k| {
-                if (progress.left(progress.ctx)) return error.ClientLeft;
-                var sc = g.scope();
-                defer sc.deinit();
-                const hs = try self.chunkStates(&sc, c);
-                max_l = @max(max_l, c.prompt_ids.len);
-                const style = try self.chunkStyle(&sc, hs, c.shift);
-                const mp = try self.modelPlan(&sc, c, hs, emb_dev, emb_mask, style, knobs, &max_u);
-                defer mp.deinit(sc.a);
-                natural_plans[k] = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, null, end_ticks);
-                naturals[k] = natural_plans[k].?.plan.ticks;
-            }
+        // ── the plan of every chunk, windows included (`engine.py:988-1002`, `:744-761`) ──
+        var segs: std.ArrayList(plan.Segment) = .empty;
+        defer segs.deinit(self.a);
+        var any_window = false;
+        for (chunks) |c| {
+            any_window = any_window or c.window != null;
+            while (segs.items.len <= c.seg) try segs.append(self.a, .{});
+            segs.items[c.seg] = .{ .window = c.window, .fill = c.fill };
         }
-        var totals = try plan.totals(self.a, naturals, knobs.duration, knobs.duration != null, knobs.fit);
-        defer totals.deinit();
-        if (knobs.duration == null) {
-            for (totals.values) |*v| v.* = null;
+        // A request with only `duration` has `_layout`'s one leading segment filled to it (`engine.py:986-987`); a
+        // host that builds chunks itself (the engine fixture) carries no segment, so it is made here.
+        if (!any_window and knobs.duration != null) {
+            segs.clearRetainingCapacity();
+            try segs.append(self.a, .{ .window = knobs.duration, .fill = true });
         }
+        var timeline = try self.planTimeline(g, body, chunks, segs.items, progress, emb_dev, emb_mask, &max_u);
+        defer timeline.deinit();
 
         // ── the chunks, placed on the time line (`engine.py:1047-1068`) ──
         var cursor: usize = 0;
         for (chunks, 0..) |c, k| {
             if (progress.left(progress.ctx)) return error.ClientLeft;
-            const total_k = totals.values[k];
             const y = blk: {
                 var sc = g.scope();
                 defer sc.deinit();
                 const hs = try self.chunkStates(&sc, c);
                 max_l = @max(max_l, c.prompt_ids.len);
                 const style = try self.chunkStyle(&sc, hs, c.shift);
-                if (natural_plans[k]) |np| {
-                    if (total_k == null) {
-                        if (observer) |o| try o.on(o.ctx, .{ .plan = .{ .dur = np.plan.dur, .pause = np.plan.pause, .stress = np.plan.stress, .ticks = np.plan.ticks, .fade = np.fade } });
-                        break :blk try self.renderChunk(&sc, c, hs, emb_dev, emb_mask, style, knobs, np, body.seed, k, progress, observer, &max_t);
-                    }
-                    const mp = try self.modelPlan(&sc, c, hs, emb_dev, emb_mask, style, knobs, &max_u);
-                    defer mp.deinit(sc.a);
-                    var cp = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, total_k, end_ticks);
-                    defer cp.deinit();
-                    if (observer) |o| try o.on(o.ctx, .{ .plan = .{ .dur = cp.plan.dur, .pause = cp.plan.pause, .stress = cp.plan.stress, .ticks = cp.plan.ticks, .fade = cp.fade } });
-                    break :blk try self.renderChunk(&sc, c, hs, emb_dev, emb_mask, style, knobs, cp, body.seed, k, progress, observer, &max_t);
-                }
-                const mp = try self.modelPlan(&sc, c, hs, emb_dev, emb_mask, style, knobs, &max_u);
-                defer mp.deinit(sc.a);
-                var cp = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, total_k, end_ticks);
-                defer cp.deinit();
+                const cp = timeline.plans[k];
                 if (observer) |o| try o.on(o.ctx, .{ .plan = .{ .dur = cp.plan.dur, .pause = cp.plan.pause, .stress = cp.plan.stress, .ticks = cp.plan.ticks, .fade = cp.fade } });
                 break :blk try self.renderChunk(&sc, c, hs, emb_dev, emb_mask, style, knobs, cp, body.seed, k, progress, observer, &max_t);
             };
@@ -658,6 +628,94 @@ pub const Engine = struct {
 
     /// `chunk_once` (`engine.py:869-893`): the cells, the conditions and their zero twin, the sampler, the decoder,
     /// the fade and the clip. `hs`/`emb`/`style` are the caller's scope's.
+    /// The plan of every chunk, without rendering: each chunk's natural plan, `_layout`'s per-segment totals
+    /// (`engine.py:988-1002`) and the totals applied (`_prepare`'s `plan_chunk(..., total, fit)`). `render` draws
+    /// from these plans, so there is one plan path and a corpus test can compare the plan alone.
+    pub const Timeline = struct {
+        arena: std.heap.ArenaAllocator,
+        plans: []ChunkPlan,
+        /// `info['natural_ticks']` per chunk: the model's `dur.sum() + pause.sum()` before any window
+        /// (`engine.py:762`).
+        naturals: []i64,
+        /// `_layout`'s total per chunk (`engine.py:998`), null = natural.
+        totals: []?i64,
+
+        pub fn deinit(self: *Timeline) void {
+            for (self.plans) |*p| p.deinit();
+            self.arena.deinit();
+        }
+
+        /// `info['ticks']`: the chunk's own length after its total was applied (`engine.py:761`).
+        pub fn ticks(self: *const Timeline, k: usize) i64 {
+            return self.plans[k].plan.ticks;
+        }
+    };
+
+    pub fn planTimeline(
+        self: *Engine,
+        g: *ops.Graph,
+        body: request.Body,
+        chunks: []const Chunk,
+        segments: []const plan.Segment,
+        progress: Progress,
+        emb: ?Array,
+        emb_mask: Array,
+        max_u: *usize,
+    ) Error!Timeline {
+        var arena = std.heap.ArenaAllocator.init(self.a);
+        errdefer arena.deinit();
+        const ta = arena.allocator();
+        const knobs = Knobs.of(body);
+        const end_ticks = knobs.endTicks();
+        const plans = try ta.alloc(ChunkPlan, chunks.len);
+        const naturals = try ta.alloc(i64, chunks.len);
+        @memset(naturals, 0);
+        var made: usize = 0;
+        errdefer for (plans[0..made]) |*p| p.deinit();
+
+        // Each chunk's natural plan, and the raw natural length the window split reads (`engine.py:992-993`: the
+        // naturals are needed whenever a segment has a window; they are also the final plan when it has none).
+        for (chunks, 0..) |c, k| {
+            if (progress.left(progress.ctx)) return error.ClientLeft;
+            var sc = g.scope();
+            defer sc.deinit();
+            const hs = try self.chunkStates(&sc, c);
+            const style = try self.chunkStyle(&sc, hs, c.shift);
+            const mp = try self.modelPlan(&sc, c, hs, emb, emb_mask, style, knobs, max_u);
+            defer mp.deinit(sc.a);
+            plans[k] = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, null, end_ticks);
+            made = k + 1;
+            var sum: i64 = 0;
+            for (mp.dur) |v| sum += v;
+            for (mp.pause) |v| sum += v;
+            naturals[k] = sum;
+        }
+
+        // `_layout` sums each chunk's **ticks** for the window split (`engine.py:994`: `_prepare(plan_only=True)`'s
+        // `info['ticks']`, after spans, the odd-tick patch and END_PAUSE), not the model's raw natural length.
+        const split = try ta.alloc(i64, chunks.len);
+        for (plans, 0..) |p, k| split[k] = p.plan.ticks;
+        const seg_of = try ta.alloc(usize, chunks.len);
+        for (chunks, 0..) |c, k| seg_of[k] = c.seg;
+        var totals = try plan.segmentTotals(self.a, split, seg_of, segments, knobs.fit);
+        defer totals.deinit();
+
+        // A chunk a window reaches is planned again with its total (`control.py:202-209`); one it does not is final.
+        for (chunks, 0..) |c, k| {
+            const t = totals.values[k] orelse continue;
+            if (progress.left(progress.ctx)) return error.ClientLeft;
+            plans[k].deinit();
+            var sc = g.scope();
+            defer sc.deinit();
+            const hs = try self.chunkStates(&sc, c);
+            const style = try self.chunkStyle(&sc, hs, c.shift);
+            const mp = try self.modelPlan(&sc, c, hs, emb, emb_mask, style, knobs, max_u);
+            defer mp.deinit(sc.a);
+            plans[k] = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, t, end_ticks);
+        }
+        return .{ .arena = arena, .plans = plans, .naturals = naturals, .totals = try ta.dupe(?i64, totals.values) };
+    }
+
     fn renderChunk(self: *Engine, g: *ops.Graph, c: Chunk, hs: Array, emb: ?Array, emb_mask: Array, style: ?Array, knobs: Knobs, cp: ChunkPlan, seed: u64, k: usize, progress: Progress, observer: ?Observer, max_t: *usize) Error![]f32 {
         var arena = std.heap.ArenaAllocator.init(g.a);
         defer arena.deinit();
