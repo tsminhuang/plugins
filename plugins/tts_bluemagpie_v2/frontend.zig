@@ -1123,6 +1123,123 @@ pub const SpeakerCtx = struct {
     }
 };
 
+// ── the pack a live test serves from ──
+
+/// One file of the pack, read whole into `aa`.
+fn packFile(aa: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const f = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer f.close(io);
+    var rb: [1 << 16]u8 = undefined;
+    var rs = f.reader(io, &rb);
+    return rs.interface.allocRemaining(aa, .limited(64 << 20));
+}
+
+fn packPath(aa: Allocator, pack: []const u8, rel: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(aa, "{s}/{s}", .{ pack, rel });
+}
+
+/// The serve configuration a live test builds from the real pack, in one arena: `plugin.zig`'s load of the config,
+/// the pack's own `vocab.json` and simplified-Chinese table, the six front ends and the vowel set (`:436-509`).
+/// The segmenter and the lexicon are heap cells because the Mandarin front end's ports keep their addresses
+/// (`loadMandarin`); the arena's `deinit` is the whole teardown.
+const Serve = struct {
+    cfg: config.Config,
+    vocab: config.Vocabs,
+    simplify: config.Simplify,
+    tok: tokens.kit_tokenizer.Tokenizer,
+    segmenter: *pkuseg.Segmenter,
+    lex: *english.Lexicon,
+    tl: taiwanese.Frontend,
+    g2p: g2p_zh.Table,
+    zh: Mandarin,
+    vowels: []const []const u8,
+
+    fn open(aa: Allocator, io: std.Io, pack: []const u8, tokdir: []const u8) !Serve {
+        var diag: config.Diag = .{};
+        const cfg = try config.parseConfig(aa, try packFile(aa, io, try packPath(aa, pack, "config.json")), &diag);
+        const vocab = try config.parseVocab(aa, try packFile(aa, io, try packPath(aa, pack, cfg.vocab)), &diag);
+        const simplify_path = try std.fmt.allocPrint(aa, "{s}/simplify.json", .{cfg.tables.mandarin});
+        const simplify = try config.parseSimplify(aa, try packFile(aa, io, try packPath(aa, pack, simplify_path)), &diag);
+        const tok = try tokens.kit_tokenizer.loadTokenizer(io, aa, tokdir);
+        const segmenter = try aa.create(pkuseg.Segmenter);
+        segmenter.* = try pkuseg.Segmenter.load(aa, try packPath(aa, pack, cfg.tables.pkuseg));
+        const lex = try aa.create(english.Lexicon);
+        lex.* = try english.Lexicon.load(aa, try packPath(aa, pack, cfg.tables.english));
+        const tl = try taiwanese.Frontend.load(aa, try packPath(aa, pack, cfg.tables.taiwanese));
+        const g2p = try g2p_zh.Table.load(aa, try packPath(aa, pack, cfg.tables.g2p_zh));
+        const zh = try loadMandarin(aa, try packPath(aa, pack, cfg.tables.mandarin), segmenter, lex, .{ .pairs = simplify.pairs }, null);
+        const symbols = try aa.alloc([]const u8, vocab.renderer.count());
+        var i: usize = 0;
+        var it = vocab.renderer.iterator();
+        while (it.next()) |e| : (i += 1) symbols[i] = e.key_ptr.*;
+        return .{
+            .cfg = cfg,
+            .vocab = vocab,
+            .simplify = simplify,
+            .tok = tok,
+            .segmenter = segmenter,
+            .lex = lex,
+            .tl = tl,
+            .g2p = g2p,
+            .zh = zh,
+            .vowels = try control.vowelSet(aa, symbols),
+        };
+    }
+
+    /// The front end's inputs, with the switches the pack states (as `plugin.zig` gives them). `barbet` is the
+    /// frozen text encoder, absent when the test only plans.
+    fn deps(self: *Serve, barbet_w: ?*const barbet.Barbet) Deps {
+        return .{
+            .tok = &self.tok,
+            .segmenter = self.segmenter,
+            .mandarin = &self.zh.frontend,
+            .english = self.lex,
+            .taiwanese = &self.tl,
+            .g2p = &self.g2p,
+            .barbet = barbet_w,
+            .renderer = &self.vocab.renderer,
+            .timing = &self.vocab.timing,
+            .vowels = self.vowels,
+            .english_trained = self.cfg.english,
+            .split_words = self.cfg.split_words,
+            .tl_ok = self.vocab.renderer.get("nan_u321") != null and self.vocab.timing.get("nan_u321") != null,
+            .number_head = self.cfg.number_head,
+            .g2p_head = self.cfg.g2p_head,
+        };
+    }
+};
+
+/// `SpeakerCtx` that also keeps the waveform it was handed: the anchor's length and the voice it picked.
+const AnchorProbe = struct {
+    ctx: SpeakerCtx,
+    samples: usize = 0,
+    vec: ?[192]f32 = null,
+
+    fn speaker(self: *AnchorProbe) engine.Speaker {
+        return .{ .ctx = self, .of = of };
+    }
+
+    fn of(ctx: ?*anyopaque, wav: []const f32) engine.Error![192]f32 {
+        const self: *AnchorProbe = @ptrCast(@alignCast(ctx.?));
+        self.samples = wav.len;
+        const e = try SpeakerCtx.of(&self.ctx, wav);
+        self.vec = e;
+        return e;
+    }
+};
+
+fn cosine(x: []const f32, y: []const f32) f64 {
+    var dot: f64 = 0;
+    var xx: f64 = 0;
+    var yy: f64 = 0;
+    for (x, y) |p, q| {
+        dot += @as(f64, p) * q;
+        xx += @as(f64, p) * p;
+        yy += @as(f64, q) * q;
+    }
+    return dot / (@sqrt(xx) * @sqrt(yy));
+}
+
 // BLUEMAGPIE_V2_FRONTEND_PACK (default /tmp/bm/v2/pack) and BLUEMAGPIE_V2_TOKENS_DIR.
 // The trigger: `[你好]{台:tsi̍t-khùn-á}` — a hyphenated reading says its syllables join, so `tl_links`/`symbols_of`
 // give the sandhi rows (`tl_*s`). Before #7 the splice called `phones(s, false)` and produced citation tones only.
@@ -1134,89 +1251,10 @@ test "tts_bluemagpie_v2 frontend: a hyphenated Tâi-lô reading takes its sandhi
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
-
-    const config_path = try std.fmt.allocPrint(a, "{s}/config.json", .{pack});
-    defer a.free(config_path);
-    var config_file = try std.Io.Dir.openFileAbsolute(io, config_path, .{});
-    defer config_file.close(io);
-    var crb: [1 << 16]u8 = undefined;
-    var crs = config_file.reader(io, &crb);
-    const cjson = try crs.interface.allocRemaining(aa, .limited(1 << 18));
-    var diag: config.Diag = .{};
-    defer diag.deinit();
-    var cfg = try config.parseConfig(a, cjson, &diag);
-    defer cfg.deinit();
-
-    const vocab_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ pack, cfg.vocab });
-    defer a.free(vocab_path);
-    var vfile = try std.Io.Dir.openFileAbsolute(io, vocab_path, .{});
-    defer vfile.close(io);
-    var vrb: [1 << 16]u8 = undefined;
-    var vrs = vfile.reader(io, &vrb);
-    const vjson = try vrs.interface.allocRemaining(aa, .limited(1 << 18));
-    var vocab = try config.parseVocab(a, vjson, &diag);
-    defer vocab.deinit();
-    const simplify_path = try std.fmt.allocPrint(a, "{s}/{s}/simplify.json", .{ pack, cfg.tables.mandarin });
-    defer a.free(simplify_path);
-    var cfile = try std.Io.Dir.openFileAbsolute(io, simplify_path, .{});
-    defer cfile.close(io);
-    var srb: [1 << 16]u8 = undefined;
-    var srs = cfile.reader(io, &srb);
-    const sjson = try srs.interface.allocRemaining(aa, .limited(1 << 22));
-    var simplify = try config.parseSimplify(a, sjson, &diag);
-    defer simplify.deinit();
-
-    var tok = try tokens.kit_tokenizer.loadTokenizer(io, a, tokdir);
-    defer tok.deinit();
-    const seg_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ pack, cfg.tables.pkuseg });
-    defer a.free(seg_path);
-    var segmenter = try pkuseg.Segmenter.load(a, seg_path);
-    defer segmenter.deinit();
-    const en_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ pack, cfg.tables.english });
-    defer a.free(en_path);
-    var lex = try english.Lexicon.load(a, en_path);
-    defer lex.deinit();
-    const tw_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ pack, cfg.tables.taiwanese });
-    defer a.free(tw_path);
-    var tl = try taiwanese.Frontend.load(a, tw_path);
-    defer tl.deinit();
-    const g2p_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ pack, cfg.tables.g2p_zh });
-    defer a.free(g2p_path);
-    var g2p = try g2p_zh.Table.load(a, g2p_path);
-    defer g2p.deinit();
-    const zh_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ pack, cfg.tables.mandarin });
-    defer a.free(zh_path);
-    var zh = try loadMandarin(a, zh_path, &segmenter, &lex, .{ .pairs = simplify.pairs }, null);
-    defer zh.deinit(a);
-
-    var vowels_buf: std.ArrayList([]const u8) = .empty;
-    {
-        const symbols = try aa.alloc([]const u8, vocab.renderer.count());
-        var i: usize = 0;
-        var it = vocab.renderer.iterator();
-        while (it.next()) |e| : (i += 1) symbols[i] = e.key_ptr.*;
-        const vs = try control.vowelSet(aa, symbols);
-        for (vs) |v| try vowels_buf.append(aa, v);
-    }
-    const deps = Deps{
-        .tok = &tok,
-        .segmenter = &segmenter,
-        .mandarin = &zh.frontend,
-        .english = &lex,
-        .taiwanese = &tl,
-        .g2p = &g2p,
-        .renderer = &vocab.renderer,
-        .timing = &vocab.timing,
-        .vowels = vowels_buf.items,
-        .english_trained = true,
-        .split_words = false,
-        .tl_ok = vocab.renderer.get("nan_u321") != null and vocab.timing.get("nan_u321") != null,
-        .number_head = false,
-        .g2p_head = false,
-    };
+    var serve = try Serve.open(aa, io, pack, tokdir);
     var g = Graph.init(aa, mlx.mlx_default_gpu_stream_new());
     defer g.deinit();
-    var got = try planRequest(&g, deps, .{ .text = "[你好]{台:tsi̍t-khùn-á}" });
+    var got = try planRequest(&g, serve.deps(null), .{ .text = "[你好]{台:tsi̍t-khùn-á}" });
     defer got.deinit();
     // A joined Tâi-lô row is `nan_u322`..`nan_u419` (`taiwanese.sandhi_base`); an unjoined one is 200..321.
     var sandhi = false;
@@ -1225,6 +1263,65 @@ test "tts_bluemagpie_v2 frontend: a hyphenated Tâi-lô reading takes its sandhi
         if ((std.fmt.parseInt(u16, u.symbol[5..], 10) catch 0) >= taiwanese.sandhi_base) sandhi = true;
     };
     try testing.expect(sandhi);
+}
+
+// BLUEMAGPIE_V2_ANCHOR_FIXTURE (tools/fixtures_anchor.py), BLUEMAGPIE_V2_PACK (default /tmp/bm/v2/pack) and
+// BLUEMAGPIE_V2_TOKENS_DIR. The reference renders chunk 0 for the voice before `_layout` gives it the time line's
+// `lead` (`engine.py:970-977` against `:1004`), so a chunk that starts at a cue keeps the model's own leading pause
+// in the anchor. With the lead folded in, the anchor is the cue window's plan and the voice it picks is another
+// (measured before this test: 29120 and 25920 samples for the reference's 33600 and 30080, CAM++ cosine 0.654 and
+// 0.515).
+test "tts_bluemagpie_v2 engine: the anchor pass draws a cue chunk at its natural length" {
+    const path = ops.fixturePath("ANCHOR") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const pack = env("BLUEMAGPIE_V2_PACK") orelse "/tmp/bm/v2/pack";
+    const tokdir = env("BLUEMAGPIE_V2_TOKENS_DIR") orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var serve = try Serve.open(aa, io, pack, tokdir);
+    var pe = try PlanEngine.open(a, pack, &serve.vocab.renderer, &serve.vocab.timing, io);
+    defer pe.deinit();
+    const bm = try barbet.Barbet.init(&pe.weights.barbet);
+    // The speaker encoder the host wires for `no_reference='anchor'` (`plugin.zig:745`): the pack's CAM++ over the
+    // fbank of the rendered chunk.
+    var cam_w = try ops.loadFile(a, pack, serve.cfg.campplus);
+    defer cam_w.deinit();
+    const sidecar = try packFile(aa, io, try packPath(aa, pack, serve.cfg.campplus_sidecar));
+    var cfx = try ops.Fixture.parse(aa, sidecar);
+    var cam = try campplus.CamPlus.init(&cam_w, try campplus.sidecarGeometry(aa, &cfx));
+    const spk_stream = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(spk_stream);
+    var g = Graph.init(aa, mlx.mlx_default_gpu_stream_new());
+    defer g.deinit();
+
+    const Fx = struct {
+        cases: []const struct {
+            id: []const u8,
+            text: []const u8,
+            description: ?[]const u8 = null,
+            seed: u64,
+            steps: u32,
+            cfg: f32,
+            anchor_samples: usize,
+            spk: [192]f32,
+        },
+    };
+    const fx = try std.json.parseFromSliceLeaky(Fx, aa, try packFile(aa, io, path), .{ .ignore_unknown_fields = true });
+    for (fx.cases) |case| {
+        const body = request.Body{ .text = case.text, .description = case.description, .seed = case.seed, .steps = case.steps, .cfg = case.cfg };
+        var fe = try planRequest(&g, serve.deps(&bm), body);
+        defer fe.deinit();
+        var probe = AnchorProbe{ .ctx = .{ .a = aa, .stream = spk_stream, .fbank = try voice.Fbank.init(80), .cam = &cam } };
+        var out: std.ArrayList(f32) = .empty;
+        defer out.deinit(a);
+        _ = try pe.eng.render(&g, body, fe.chunks, .{}, probe.speaker(), null, &out);
+        const cos = cosine(probe.vec.?[0..], case.spk[0..]);
+        std.debug.print("[anchor] {s}: {d} samples (reference {d}), spk cos {d:.4}\n", .{ case.id, probe.samples, case.anchor_samples, cos });
+        try testing.expectEqual(case.anchor_samples, probe.samples);
+        try testing.expect(cos >= 0.99);
+    }
 }
 
 // ── the plan's engine, for the corpus (`Engine.planTimeline`) ──
@@ -1265,6 +1362,16 @@ const PlanEngine = struct {
         errdefer el.deinit();
         var weights = try PlanWeights.open(a, pack);
         errdefer weights.deinit();
+        // The recording condition the pack states (`engine.py:94`) is part of the renderer's input; `plugin.zig`
+        // hands it to the engine, so a test engine that renders must too (`config.zig:596` reads it the same way).
+        var rec: ?plan.Rec = null;
+        if (cfg.tables.rec) |r| {
+            const cond_path = try std.fmt.allocPrint(a, "{s}/{s}/condition.json", .{ pack, r });
+            defer a.free(cond_path);
+            const cond = try packFile(a, io, cond_path);
+            defer a.free(cond);
+            rec = try config.parseRec(a, cond, &diag);
+        }
         const eng = try engine.Engine.init(a, mlx.mlx_default_gpu_stream_new(), .{
             .renderer = &weights.renderer,
             .timing = &weights.timing,
@@ -1279,6 +1386,7 @@ const PlanEngine = struct {
             .renderer = renderer,
             .timing = timing,
             .elasticity = &el.map,
+            .rec = rec,
         });
         return .{ .weights = weights, .elasticity = el, .eng = eng };
     }

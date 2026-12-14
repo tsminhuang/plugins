@@ -343,11 +343,17 @@ pub const Engine = struct {
                     log.err("[tts_bluemagpie_v2] engine: no_reference='anchor' but the host wired no speaker encoder", .{});
                     return error.NoSpeaker;
                 };
-                // The anchor render runs with TAIL_GUIDANCE and END_PAUSE off and no window (`engine.py:971-977`).
+                // The anchor render runs with TAIL_GUIDANCE and END_PAUSE off and no window (`engine.py:971-977`). It
+                // is also rendered before `_layout` hands chunk 0 the time line's control (`engine.py:1004`), so it
+                // carries no `lead`: a chunk that starts at a cue keeps the model's own leading pause, where a
+                // windowed chunk is cut to the 3-tick edge (`control.py:203`). With the lead in, the anchor's plan
+                // opens on 3 ticks instead of the model's pause (27 short on the 1 s first cue of k_cue0).
+                var c0 = chunks[0];
+                c0.lead = null;
                 var k0 = knobs;
                 k0.tail = null;
                 k0.end_pause = null;
-                const y = try self.renderPipeline(g, chunks[0], null, k0, null, null, body.seed, 0, progress, null, &max_l, &max_u, &max_t);
+                const y = try self.renderPipeline(g, c0, null, k0, null, null, body.seed, 0, progress, null, &max_l, &max_u, &max_t);
                 defer self.a.free(y);
                 emb = sp.of(sp.ctx, y) catch |err| {
                     log.err("[tts_bluemagpie_v2] engine: the speaker encoder failed: {s}", .{@errorName(err)});
