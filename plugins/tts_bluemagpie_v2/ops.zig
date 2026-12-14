@@ -1,7 +1,7 @@
 //! What the kit's `mlx_ops.Graph` leaves to a plugin and every speech module of this one needs the same way: a pack
 //! file's tensors by the names the reference's state dict uses, the exact GELU, a causal depthwise convolution on the
-//! time axis of a `[B, T, C]` tensor, the Fourier features of an ODE time, host read-back, and the fixture reader of
-//! the live tests.
+//! time axis of a `[B, T, C]` tensor, the Fourier features of an ODE time, host read-back, and a fixture tensor moved
+//! onto the device. The fixture reader itself is pure Zig and lives in `fixture.zig`, so its tests run with no device.
 //!
 //! Layouts: the reference's speech modules are `nn.Conv1d` over `[B, C, T]` and `nn.Linear` over `[B, T, C]` and
 //! transpose between them; here a sequence is `[B, T, C]` throughout (MLX's own layout for `conv1d`), and only a
@@ -10,12 +10,21 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
+const fx = @import("fixture.zig");
 
 pub const Graph = kit.mlx_ops.Graph;
 pub const Array = kit.mlx_ops.Array;
 pub const Stream = kit.mlx_ops.Stream;
 pub const Dtype = kit.mlx_ops.Dtype;
 pub const Error = error{ MlxError, OutOfMemory, MissingTensor, BadFixture };
+
+// The fixture reader, re-exported so a module imports `ops` alone.
+pub const Fixture = fx.Fixture;
+pub const Tensor = fx.Tensor;
+pub const fixturePath = fx.fixturePath;
+pub const flatten = fx.flatten;
+pub const maxAbs = fx.maxAbs;
+pub const peak = fx.peak;
 
 pub fn free(x: Array) void {
     _ = mlx.mlx_array_free(x);
@@ -94,146 +103,6 @@ pub fn readF32(g: *Graph, x: Array) Error![]f32 {
     return out;
 }
 
-pub fn maxAbs(x: []const f32, y: []const f32) f32 {
-    std.debug.assert(x.len == y.len);
-    var m: f32 = 0;
-    for (x, y) |a_, b_| m = @max(m, @abs(a_ - b_));
-    return m;
-}
-
-pub fn peak(x: []const f32) f32 {
-    var m: f32 = 0;
-    for (x) |v| m = @max(m, @abs(v));
-    return m;
-}
-
-// ── fixtures ──
-
-extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
-
-/// The path in `BLUEMAGPIE_V2_<NAME>_FIXTURE`, when a live test has its fixture.
-pub fn fixturePath(comptime name: []const u8) ?[:0]const u8 {
-    const z = getenv("BLUEMAGPIE_V2_" ++ name ++ "_FIXTURE") orelse return null;
-    return std.mem.span(z);
-}
-
-/// A tensor of a fixture: its numbers row-major and its shape.
-pub const Tensor = struct {
-    data: []const f32,
-    shape: []const usize,
-
-    pub fn size(t: Tensor) usize {
-        var n: usize = 1;
-        for (t.shape) |d| n *= d;
-        return n;
-    }
-};
-
-/// A fixture file of `tools/fixtures_*.py`: one JSON object; a tensor is a nested list, read with `tensor`.
-pub const Fixture = struct {
-    arena: std.heap.ArenaAllocator,
-    root: std.json.Value,
-
-    pub fn parse(parent: std.mem.Allocator, json: []const u8) Error!Fixture {
-        var fx = Fixture{ .arena = std.heap.ArenaAllocator.init(parent), .root = .null };
-        errdefer fx.arena.deinit();
-        fx.root = try decode(fx.arena.allocator(), json);
-        return fx;
-    }
-
-    pub fn open(parent: std.mem.Allocator, path: []const u8) Error!Fixture {
-        var fx = Fixture{ .arena = std.heap.ArenaAllocator.init(parent), .root = .null };
-        errdefer fx.arena.deinit();
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return error.BadFixture;
-        defer f.close(io);
-        var rb: [1 << 16]u8 = undefined;
-        var rs = f.reader(io, &rb);
-        const body = rs.interface.allocRemaining(fx.arena.allocator(), .limited(1 << 30)) catch return error.BadFixture;
-        fx.root = try decode(fx.arena.allocator(), body);
-        return fx;
-    }
-
-    fn decode(a: std.mem.Allocator, json: []const u8) Error!std.json.Value {
-        const v = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.BadFixture;
-        if (v != .object) return error.BadFixture;
-        return v;
-    }
-
-    pub fn deinit(fx: *Fixture) void {
-        fx.arena.deinit();
-    }
-
-    /// The tensor `name` of the root object, or of the object under `section` (`"inputs"`, `"outputs"`) when given.
-    pub fn tensor(fx: *Fixture, section: ?[]const u8, name: []const u8) Error!Tensor {
-        return flatten(fx.arena.allocator(), try fx.member(section, name));
-    }
-
-    pub fn number(fx: *const Fixture, section: ?[]const u8, name: []const u8) Error!f32 {
-        return switch (try fx.member(section, name)) {
-            .integer => |i| @floatFromInt(i),
-            .float => |f| @floatCast(f),
-            else => error.BadFixture,
-        };
-    }
-
-    pub fn integer(fx: *const Fixture, section: ?[]const u8, name: []const u8) Error!i64 {
-        return switch (try fx.member(section, name)) {
-            .integer => |i| i,
-            .float => |f| if (@floor(f) == f) @intFromFloat(f) else error.BadFixture,
-            else => error.BadFixture,
-        };
-    }
-
-    /// The string `name` of the root object, or of the object under `section` when given.
-    pub fn text(fx: *const Fixture, section: ?[]const u8, name: []const u8) Error![]const u8 {
-        return switch (try fx.member(section, name)) {
-            .string => |s| s,
-            else => error.BadFixture,
-        };
-    }
-
-    fn member(fx: *const Fixture, section: ?[]const u8, key: []const u8) Error!std.json.Value {
-        var v = fx.root;
-        if (section) |s| v = try at(v, s);
-        return at(v, key);
-    }
-};
-
-fn at(v: std.json.Value, key: []const u8) Error!std.json.Value {
-    if (v != .object) return error.BadFixture;
-    return v.object.get(key) orelse error.BadFixture;
-}
-
-/// A nested list read row-major, its shape taken from the first element at each depth and checked on the rest.
-/// Integers are tensors too (token ids), stored as f32.
-pub fn flatten(a: std.mem.Allocator, v: std.json.Value) Error!Tensor {
-    var shape: std.ArrayList(usize) = .empty;
-    var data: std.ArrayList(f32) = .empty;
-    var depth: usize = 0;
-    try walk(a, &shape, &data, &depth, v);
-    return .{ .data = try data.toOwnedSlice(a), .shape = try shape.toOwnedSlice(a) };
-}
-
-fn walk(a: std.mem.Allocator, shape: *std.ArrayList(usize), data: *std.ArrayList(f32), depth: *usize, v: std.json.Value) Error!void {
-    switch (v) {
-        .integer => |i| try data.append(a, @floatFromInt(i)),
-        .float => |f| try data.append(a, @floatCast(f)),
-        .array => |items| {
-            if (depth.* == shape.items.len) {
-                try shape.append(a, items.items.len);
-            } else if (shape.items[depth.*] != items.items.len) {
-                return error.BadFixture; // ragged
-            }
-            depth.* += 1;
-            for (items.items) |item| try walk(a, shape, data, depth, item);
-            depth.* -= 1;
-        },
-        else => return error.BadFixture,
-    }
-}
-
 /// `t` on the device as `dt`.
 pub fn array(g: *Graph, t: Tensor, dt: Dtype) Error!Array {
     const sh = try g.a.alloc(c_int, t.shape.len);
@@ -247,72 +116,46 @@ pub fn array(g: *Graph, t: Tensor, dt: Dtype) Error!Array {
 
 const testing = std.testing;
 
-test "tts_bluemagpie_v2 ops: a fixture tensor is read row-major with its shape; a ragged or missing one is refused" {
-    const a = testing.allocator;
-    var fx = try Fixture.parse(a, "{\"inputs\":{\"x\":[[1,2,3],[4,5,6]],\"ids\":[7,8]},\"steps\":8,\"rate\":2.5,\"name\":\"flow\"}");
-    defer fx.deinit();
-    const x = try fx.tensor("inputs", "x");
-    try testing.expectEqualSlices(usize, &.{ 2, 3 }, x.shape);
-    try testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6 }, x.data);
-    try testing.expectEqual(@as(usize, 6), x.size());
-    const ids = try fx.tensor("inputs", "ids");
-    try testing.expectEqualSlices(f32, &.{ 7, 8 }, ids.data);
-    const t = try fx.tensor(null, "rate");
-    try testing.expectEqual(@as(usize, 0), t.shape.len);
-    try testing.expectEqual(@as(f32, 2.5), t.data[0]);
-    try testing.expectEqual(@as(i64, 8), try fx.integer(null, "steps"));
-    try testing.expectEqualStrings("flow", try fx.text(null, "name"));
-    try testing.expectError(error.BadFixture, fx.tensor("inputs", "nope"));
-    try testing.expectError(error.BadFixture, fx.tensor("outputs", "x"));
-    var ragged = try Fixture.parse(a, "{\"x\":[[1,2],[3]]}");
-    defer ragged.deinit();
-    try testing.expectError(error.BadFixture, ragged.tensor(null, "x"));
-    try testing.expectError(error.BadFixture, Fixture.parse(a, "[1,2]"));
-    var typed = try Fixture.parse(a, "{\"x\":\"a\"}");
-    defer typed.deinit();
-    try testing.expectError(error.BadFixture, typed.tensor(null, "x"));
-}
-
 // BLUEMAGPIE_V2_OPS_FIXTURE=<a directory made by tools/fixtures_ops.py>/ops.json
 test "tts_bluemagpie_v2 ops: the helpers and the pack loader match torch on the fixture" {
     const path = fixturePath("OPS") orelse return error.SkipZigTest;
     const a = testing.allocator;
-    var fx = try Fixture.open(a, path);
-    defer fx.deinit();
+    var f = try Fixture.open(a, path);
+    defer f.deinit();
     const s = mlx.mlx_default_gpu_stream_new();
     var g = Graph.init(a, s);
     defer g.deinit();
 
-    const x = try array(&g, try fx.tensor("inputs", "x"), .float32);
+    const x = try array(&g, try f.tensor("inputs", "x"), .float32);
     const got_gelu = try readF32(&g, try gelu(&g, x));
     defer a.free(got_gelu);
-    const want_gelu = try fx.tensor("outputs", "gelu");
+    const want_gelu = try f.tensor("outputs", "gelu");
     const d_gelu = maxAbs(got_gelu, want_gelu.data);
 
-    const cx = try array(&g, try fx.tensor("inputs", "conv_x"), .float32);
-    const cw = try array(&g, try fx.tensor("inputs", "conv_w"), .float32);
-    const cb = try array(&g, try fx.tensor("inputs", "conv_b"), .float32);
-    const dilation: c_int = @intCast(try fx.integer("inputs", "conv_dilation"));
+    const cx = try array(&g, try f.tensor("inputs", "conv_x"), .float32);
+    const cw = try array(&g, try f.tensor("inputs", "conv_w"), .float32);
+    const cb = try array(&g, try f.tensor("inputs", "conv_b"), .float32);
+    const dilation: c_int = @intCast(try f.integer("inputs", "conv_dilation"));
     const got_conv = try readF32(&g, try causalDwConv(&g, cx, cw, cb, dilation));
     defer a.free(got_conv);
-    const want_conv = try fx.tensor("outputs", "conv");
+    const want_conv = try f.tensor("outputs", "conv");
     const d_conv = maxAbs(got_conv, want_conv.data);
 
-    const t_flow = try array(&g, try fx.tensor("inputs", "t_flow"), .float32);
+    const t_flow = try array(&g, try f.tensor("inputs", "t_flow"), .float32);
     const got_flow = try readF32(&g, try fourier(&g, t_flow, 16, 10000.0, 1000.0));
     defer a.free(got_flow);
-    const want_flow = try fx.tensor("outputs", "fourier_flow");
+    const want_flow = try f.tensor("outputs", "fourier_flow");
     const d_flow = maxAbs(got_flow, want_flow.data);
 
-    const t_prior = try array(&g, try fx.tensor("inputs", "t_prior"), .float32);
+    const t_prior = try array(&g, try f.tensor("inputs", "t_prior"), .float32);
     const got_prior = try readF32(&g, try fourier(&g, t_prior, 32, 1000.0, 1000.0));
     defer a.free(got_prior);
-    const want_prior = try fx.tensor("outputs", "fourier_prior");
+    const want_prior = try f.tensor("outputs", "fourier_prior");
     const d_prior = maxAbs(got_prior, want_prior.data);
 
     // The safetensors beside the fixture loads through the pack's own reader and keeps its stored dtypes.
     const slash = std.mem.lastIndexOfScalar(u8, path, '/').?;
-    var w = try loadFile(a, path[0..slash], try fx.text(null, "weights"));
+    var w = try loadFile(a, path[0..slash], try f.text(null, "weights"));
     defer w.deinit();
     try testing.expectEqual(@as(u32, 3), w.count());
     try testing.expect(w.get("nope.weight") == null);
@@ -325,10 +168,10 @@ test "tts_bluemagpie_v2 ops: the helpers and the pack loader match torch on the 
     try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(lw));
     try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(emb));
     try touch(&w);
-    const lx = try array(&g, try fx.tensor("inputs", "lin_x"), .float32);
+    const lx = try array(&g, try f.tensor("inputs", "lin_x"), .float32);
     const got_lin = try readF32(&g, try g.linear(lx, lw, bias));
     defer a.free(got_lin);
-    const want_lin = try fx.tensor("outputs", "lin");
+    const want_lin = try f.tensor("outputs", "lin");
     const d_lin = maxAbs(got_lin, want_lin.data);
 
     std.debug.print("\n[ops] gelu {d}: max|d| {d:.7}; causal dwconv {d}: {d:.7}; fourier {d}: {d:.7}, {d}: {d:.7}; loaded linear {d}: {d:.7}\n", .{

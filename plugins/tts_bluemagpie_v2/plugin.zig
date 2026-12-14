@@ -8,11 +8,6 @@ const c = @import("mlx_c");
 const abi = kit.abi.media;
 pub const config = @import("config.zig");
 
-// Files whose tests run with this root: the MLX-free ones under `zig build test`.
-comptime {
-    _ = @import("ops.zig");
-}
-
 /// Shown at install and in Settings.
 pub const version = "0.1.0";
 

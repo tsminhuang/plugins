@@ -8,6 +8,15 @@ pub const model_types = [_][]const u8{"tts_bluemagpie_v2"};
 
 pub const claims = kit.sdk.mediaClaimsByType(&model_types);
 
+// The files whose MLX-free tests run under `zig build test`, whose root this file is. That test binary links
+// nothing but libSystem, so a file listed here must not reach MLX from any of its tests: a module's pure logic
+// lives in its own file without MLX (the reader in `fixture.zig`, the plans in `*_plan.zig`), and its tests on
+// the device run through `live_tests.zig`.
+comptime {
+    _ = @import("fixture.zig");
+    _ = @import("request.zig");
+}
+
 pub const sample_rate = 16000;
 pub const max_seconds = 30;
 pub const chunks = 4;
