@@ -125,6 +125,9 @@ pub const Stage = enum { hard, context, uncond_hard, uncond_context, tail, noise
 /// engine frees after the callback.
 pub const Trace = union(enum) {
     plan: struct { dur: []const i64, pause: []const i64, stress: []const i64, ticks: i64, fade: usize },
+    /// Whether the conditional pass was given the recording condition (`engine.py:783-785`); a `[台語]` request is
+    /// not (`:1024`).
+    rec: bool,
     cells: struct {
         phones: []const i32,
         languages: []const i32,
@@ -635,13 +638,14 @@ pub const Engine = struct {
         const hs = try self.chunkStates(&sc, c);
         max_l.* = @max(max_l.*, c.prompt_ids.len);
         const style = style_override orelse try self.chunkStyle(&sc, hs, c.shift);
-        const mp = try self.modelPlan(&sc, c, hs, emb, if (emb != null) try g.ones(&.{1}, .float32) else try g.zeros(&.{1}, .float32), style, knobs, max_u);
+        const kk = knobs.forChunk(c);
+        const mp = try self.modelPlan(&sc, c, hs, emb, if (emb != null) try g.ones(&.{1}, .float32) else try g.zeros(&.{1}, .float32), style, kk, max_u);
         defer mp.deinit(sc.a);
-        var cp = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, total, knobs.endTicks());
+        var cp = try self.chunkPlan(self.a, c, mp.dur, mp.pause, kk, total, kk.endTicks());
         defer cp.deinit();
         if (observer) |o| try o.on(o.ctx, .{ .plan = .{ .dur = cp.plan.dur, .pause = cp.plan.pause, .stress = cp.plan.stress, .ticks = cp.plan.ticks, .fade = cp.fade } });
         const mask = if (emb != null) try sc.ones(&.{1}, .float32) else try sc.zeros(&.{1}, .float32);
-        return self.renderChunk(&sc, c, hs, emb, mask, style, knobs, cp, seed, k, progress, observer, max_t);
+        return self.renderChunk(&sc, c, hs, emb, mask, style, kk, cp, seed, k, progress, observer, max_t);
     }
 
     /// `chunk_once` (`engine.py:869-893`): the cells, the conditions and their zero twin, the sampler, the decoder,
@@ -684,7 +688,6 @@ pub const Engine = struct {
         errdefer arena.deinit();
         const ta = arena.allocator();
         const knobs = Knobs.of(body);
-        const end_ticks = knobs.endTicks();
         const plans = try ta.alloc(ChunkPlan, chunks.len);
         const naturals = try ta.alloc(i64, chunks.len);
         @memset(naturals, 0);
@@ -699,9 +702,10 @@ pub const Engine = struct {
             defer sc.deinit();
             const hs = try self.chunkStates(&sc, c);
             const style = try self.chunkStyle(&sc, hs, c.shift);
-            const mp = try self.modelPlan(&sc, c, hs, emb, emb_mask, style, knobs, max_u);
+            const kk = knobs.forChunk(c);
+            const mp = try self.modelPlan(&sc, c, hs, emb, emb_mask, style, kk, max_u);
             defer mp.deinit(sc.a);
-            plans[k] = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, null, end_ticks);
+            plans[k] = try self.chunkPlan(self.a, c, mp.dur, mp.pause, kk, null, kk.endTicks());
             made = k + 1;
             var sum: i64 = 0;
             for (mp.dur) |v| sum += v;
@@ -727,9 +731,10 @@ pub const Engine = struct {
             defer sc.deinit();
             const hs = try self.chunkStates(&sc, c);
             const style = try self.chunkStyle(&sc, hs, c.shift);
-            const mp = try self.modelPlan(&sc, c, hs, emb, emb_mask, style, knobs, max_u);
+            const kk = knobs.forChunk(c);
+            const mp = try self.modelPlan(&sc, c, hs, emb, emb_mask, style, kk, max_u);
             defer mp.deinit(sc.a);
-            plans[k] = try self.chunkPlan(self.a, c, mp.dur, mp.pause, knobs, t, end_ticks);
+            plans[k] = try self.chunkPlan(self.a, c, mp.dur, mp.pause, kk, t, kk.endTicks());
         }
         return .{ .arena = arena, .plans = plans, .naturals = naturals, .totals = try ta.dupe(?i64, totals.values) };
     }
@@ -808,8 +813,11 @@ pub const Engine = struct {
             .style_mask = if (style == null) try g.zeros(&.{1}, .float32) else try g.ones(&.{1}, .float32),
         };
         // `engine.py:783-785` adds the condition to the conditional set only; the unconditional pass is the zero
-        // condition without it. `set_rec`'s vector and mask (`engine.py:266`) are `[1, 17]`.
-        if (self.rec) |r| {
+        // condition without it. `set_rec`'s vector and mask (`engine.py:266`) are `[1, 17]`. A `[台語]` request
+        // renders with none: `synth` sets `rec` to None before its chunks (`engine.py:1024`).
+        const rec = if (c.phone_tw) null else self.rec;
+        if (observer) |o| try o.on(o.ctx, .{ .rec = rec != null });
+        if (rec) |r| {
             const sh = [_]c_int{ 1, plan.rec_cols };
             conds.rec = try g.fromSlice(f32, &r.values, &sh);
             conds.rec_mask = try g.fromSlice(f32, &r.mask, &sh);
@@ -818,7 +826,8 @@ pub const Engine = struct {
         unconds.valid = valid;
 
         var rows_guide: []flow.Row = &.{};
-        if (knobs.tail) |ts| {
+        const kn = knobs.forChunk(c);
+        if (kn.tail) |ts| {
             const rule = flow.TailRule{ .seconds = ts.seconds, .after_ticks = 10, .ramp_ticks = 4, .min_pause_ticks = 12 };
             const w = try flow.tailWeights(ta, silences.items, t, rule);
             const wdev = try g.fromSlice(f32, w, &.{ 1, @intCast(t), 1 });
@@ -1149,6 +1158,7 @@ fn onTrace(ctx: ?*anyopaque, trace: Trace) Error!void {
                 try self.cmp(want_mask, mask, "cells.mask", 0);
             }
         },
+        .rec => {}, // not part of the fixture's record: the recorder saw the reference's own `self.rec`
         .device => |dev| {
             const e = try self.current();
             const host = try ops.readF32(self.graph, dev.x);

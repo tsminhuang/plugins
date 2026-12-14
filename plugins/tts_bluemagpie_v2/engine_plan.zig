@@ -13,6 +13,7 @@
 //! to the reference composition, so the live test compares the same numbers the engine makes.
 
 const std = @import("std");
+const control = @import("control.zig");
 const request = @import("request.zig");
 const timing_plan = @import("timing_plan.zig");
 
@@ -265,6 +266,17 @@ pub const Knobs = struct {
         const e = k.end_pause orelse return null;
         return @intFromFloat(timing_plan.roundEven(e * 100.0));
     }
+
+    /// The knobs a chunk renders with. `synth` swaps `tail_guidance` and `end_pause` for their Taiwanese values for a
+    /// `[台語]` text (`engine.py:1022-1030`): `TAIL_GUIDANCE_NAN` and `END_PAUSE_NAN`, both off (`:71-72,83`), and no
+    /// request field reaches either, so such a chunk renders with neither.
+    pub fn forChunk(k: Knobs, c: Chunk) Knobs {
+        if (!c.phone_tw) return k;
+        var out = k;
+        out.tail = null;
+        out.end_pause = null;
+        return out;
+    }
 };
 
 pub const Fit = enum { auto, fill, max };
@@ -460,6 +472,10 @@ pub const Chunk = struct {
     /// and after every phone with one (`renderer-v5/engine.py:769-774`), while the engine plans that silence from the
     /// chunk's own plan (`engine.py:988-1002`, `control.plan_chunk`), so one row per phone is the whole contract.
     text: []const u8,
+    /// Whether this chunk is a `[台語]` text on the phone path (`engine.py:1022-1030`): the front end sets it when it
+    /// strips the tag. That request renders with no recording condition (`:1024`), `TAIL_GUIDANCE_NAN` (`:1025`) and
+    /// `END_PAUSE_NAN` (`:308-311`), all three off.
+    phone_tw: bool = false,
     /// The chat prompt's token ids, `render_ids` of `engine.py:687-695`.
     prompt_ids: []const u32 = &.{},
     /// The frozen text model's states `[prompt_ids.len, 1536]` f32, row-major, when the host already has them.
@@ -737,4 +753,96 @@ test "tts_bluemagpie_v2 engine_plan: a bad unit stream is refused by name" {
     const wide = [_]Unit{.{ .symbol = "zh_001", .timing = "zh_001", .token = 1, .word_end = true, .char_a = 0, .char_b = 9 }};
     chunks[0].units = &wide;
     try testing.expectError(error.BadUnit, validate(&chunks, 8, &renderer, &timing_vocab));
+}
+
+/// `tools/fixtures_tw_plan.py`: the reference's own plan of the two `[台語]` corpus cases, which `synth` renders
+/// through the phone path (`engine.py:1022-1030`).
+fn twPlanPath() ?[:0]const u8 {
+    return ops_fixture.fixturePath("TWPLAN");
+}
+
+/// The byte offset of every code point of `text`, then the text's length: a fixture's character indices are code
+/// points, `Chunk`'s are bytes (`frontend_plan.zig:11`).
+fn codePointBytes(a: Allocator, text: []const u8) ![]usize {
+    var at: std.ArrayList(usize) = .empty;
+    defer at.deinit(a);
+    var i: usize = 0;
+    try at.append(a, i);
+    while (i < text.len) {
+        i += std.unicode.utf8ByteSequenceLength(text[i]) catch return error.BadFixture;
+        try at.append(a, i);
+    }
+    return at.toOwnedSlice(a);
+}
+
+/// `chunkPlan`'s call into `plan_chunk` (`engine.py:754`) over a fixture's model plan, with the end pause
+/// `end_ticks` asks for; the odd tick and the sum follow in the test, as `chunkPlan` does them (`:759-761`).
+fn planOver(a: Allocator, natural: []const i64, pauses: []const i64, end_ticks: ?i64) !control.Plan {
+    const n = natural.len;
+    const nat = try a.alloc(f64, n);
+    for (natural, nat) |d, *v| v.* = @floatFromInt(d);
+    const pz = try a.alloc(f64, n + 1);
+    for (pauses, pz) |q, *v| v.* = @floatFromInt(q);
+    return control.planChunk(a, nat, pz, try a.alloc(f64, n), &.{}, &.{}, try a.alloc(bool, n), null, .fill, 3, end_ticks);
+}
+
+test "tts_bluemagpie_v2 engine_plan: a [台語] chunk is planned without the end pause" {
+    const path = twPlanPath() orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fx = try ops_fixture.Fixture.open(a, path);
+    defer fx.deinit();
+    for (try items(fx.root, "cases")) |case| {
+        const text = try textOf(case, "text");
+        const durs = try intsOf(a, case, "durs");
+        const pauses = try intsOf(a, case, "pauses");
+        const chars = try intsOf(a, case, "chars");
+        const n = durs.len;
+        try testing.expectEqual(n + 1, pauses.len);
+        try testing.expectEqual(n, chars.len);
+
+        // The chunk the front end hands the engine (`frontend.zig`'s `prepareChunk`): the tag is stripped and the
+        // chunk carries the request's mark.
+        const at = try codePointBytes(a, text);
+        var units: std.ArrayList(Unit) = .empty;
+        for (chars) |ch| {
+            if (ch < 0 or @as(usize, @intCast(ch)) + 1 >= at.len) return error.BadFixture;
+            const i: usize = @intCast(ch);
+            try units.append(a, .{ .symbol = "nan_u0", .timing = "nan_u0", .token = 0, .word_end = true, .char_a = @intCast(at[i]), .char_b = @intCast(at[i + 1]) });
+        }
+        const body = request.Body{ .text = try textOf(case, "tag_text") }; // the request's own 0.3 s end pause
+        const k = Knobs.of(body);
+        const tw = Chunk{ .text = text, .phone_tw = true, .prompt_ids = &.{ 0, 1 }, .shift = 0, .prefix_token = 0, .units = units.items };
+        const md = Chunk{ .text = text, .prompt_ids = &.{ 0, 1 }, .shift = 0, .prefix_token = 0, .units = units.items };
+        try testing.expectEqual(@as(i64, 30), k.endTicks().?);
+        try testing.expect(k.forChunk(tw).endTicks() == null);
+        try testing.expectEqual(@as(?i64, 30), k.forChunk(md).endTicks());
+
+        const want_ticks: i64 = @intFromFloat(try numberOf(case, "ticks"));
+        var p = try planOver(a, durs, pauses, k.forChunk(tw).endTicks());
+        defer p.deinit();
+        control.oddTickPatch(p.dur, p.pause);
+        var ticks: i64 = 0;
+        for (p.dur) |x| ticks += x;
+        for (p.pause) |x| ticks += x;
+        std.debug.print("[engine_plan] {s}: {d} ticks (the reference's {d}), last pause {d}, fade {d} samples\n", .{
+            try textOf(case, "id"), ticks, want_ticks, p.pause[n], endFadeSamples(p.pause[n], k.forChunk(tw).endTicks(), null, false),
+        });
+        try testing.expectEqual(want_ticks, ticks);
+        try testing.expectEqual(pauses[n], p.pause[n]);
+        try testing.expectEqual(@as(usize, 0), endFadeSamples(p.pause[n], k.forChunk(tw).endTicks(), null, false));
+
+        // The same plan with the request's end pause: only the trailing pause moves, to the 0.3 s, and the end fade
+        // that goes with it comes back.
+        var m = try planOver(a, durs, pauses, k.forChunk(md).endTicks());
+        defer m.deinit();
+        control.oddTickPatch(m.dur, m.pause);
+        try testing.expectEqual(@as(i64, 30), m.pause[n]);
+        try testing.expectEqual(@as(usize, 1600), endFadeSamples(m.pause[n], k.forChunk(md).endTicks(), null, false));
+        var moved: i64 = 0;
+        for (m.dur) |x| moved += x;
+        for (m.pause) |x| moved += x;
+        try testing.expectEqual(want_ticks + 30 - pauses[n], moved);
+    }
 }

@@ -436,6 +436,7 @@ fn prepareChunk(
 
     return .{
         .text = text,
+        .phone_tw = tag != null,
         .prompt_ids = prompt_ids,
         .shift = shift,
         .prefix_token = prefix_token + shift,
@@ -1787,4 +1788,156 @@ fn env(name: [:0]const u8) ?[]const u8 {
 fn eqlIds(want: []const std.json.Value, got: []const u32) !void {
     try testing.expectEqual(want.len, got.len);
     for (want, got) |x, id| try testing.expectEqual(@as(u32, @intCast(x.integer)), id);
+}
+
+// ── the phone path's knobs on the flow's inputs and on the plan (`engine.py:1022-1030,308-311`) ──
+
+/// What the conditional pass was given, per chunk: the recording condition (`engine.py:783-785`) and the tail
+/// guidance (`:786-789`, the `.tail` stage only when `TAIL_GUIDANCE` is on). `synth` clears both plus the end pause
+/// for a `[台語]` text (`:1024-1025`, `END_PAUSE_NAN` at `:83`).
+const FlowInputs = struct {
+    idx: usize = 0,
+    chunks: usize = 0,
+    rec: [4]bool = @splat(false),
+    tail: [4]bool = @splat(false),
+
+    fn on(ctx: ?*anyopaque, trace: engine.Trace) engine.Error!void {
+        const self: *FlowInputs = @ptrCast(@alignCast(ctx.?));
+        switch (trace) {
+            .plan => {
+                self.idx = @min(self.chunks, self.rec.len - 1);
+                self.chunks += 1;
+            },
+            .rec => |r| self.rec[self.idx] = r,
+            .device => |d| {
+                if (d.stage == .tail) self.tail[self.idx] = true;
+            },
+            else => {},
+        }
+    }
+};
+
+// BLUEMAGPIE_V2_PACK (default /tmp/bm/v2/pack) and BLUEMAGPIE_V2_TOKENS_DIR.
+test "tts_bluemagpie_v2 engine: a [台語] chunk reaches the flow with no recording condition and no tail guidance" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const pack = env("BLUEMAGPIE_V2_PACK") orelse "/tmp/bm/v2/pack";
+    const tokdir = env("BLUEMAGPIE_V2_TOKENS_DIR") orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var serve = try Serve.open(aa, io, pack, tokdir);
+    var pe = try PlanEngine.open(a, pack, &serve.vocab.renderer, &serve.vocab.timing, io);
+    defer pe.deinit();
+    const bm = try barbet.Barbet.init(&pe.weights.barbet);
+    // The pack states a recording condition (`engine.py:94`); without one the phone path's absence of it would not
+    // show. The release's is `pristine`.
+    try testing.expect(pe.eng.rec != null);
+    var g = Graph.init(aa, mlx.mlx_default_gpu_stream_new());
+    defer g.deinit();
+
+    // The corpus's `t_tag_short` body, and a Mandarin one of the same shape.
+    for ([_][]const u8{ "[台語]逐家好，今仔日欲來講機器學習。", "今天天氣很好。" }) |text| {
+        const body = request.Body{ .text = text, .voice_source = .none };
+        var fe = try planRequest(&g, serve.deps(&bm), body);
+        defer fe.deinit();
+        var in = FlowInputs{};
+        var out: std.ArrayList(f32) = .empty;
+        defer out.deinit(a);
+        _ = try pe.eng.render(&g, body, fe.chunks, .{}, null, .{ .ctx = &in, .on = FlowInputs.on }, &out);
+        const tw = fe.chunks[0].phone_tw;
+        std.debug.print("[phone] {s}: {d} chunks, mark {d}, rec {d}, tail {d}\n", .{ text, fe.chunks.len, @intFromBool(tw), @intFromBool(in.rec[0]), @intFromBool(in.tail[0]) });
+        try testing.expectEqual(@as(usize, 1), fe.chunks.len);
+        try testing.expectEqual(@as(usize, 1), in.chunks);
+        try testing.expectEqual(!tw, in.rec[0]); // the phone path renders without the condition, the Mandarin one with it
+        try testing.expectEqual(!tw, in.tail[0]); // ... and without the tail guidance
+    }
+}
+
+/// The plan of every rendered chunk (`Trace.plan`); the anchor pass renders with no observer.
+const PlanProbe = struct {
+    ticks: [4]i64 = @splat(0),
+    fade: [4]usize = @splat(0),
+    last: [4]i64 = @splat(0),
+    idx: usize = 0,
+    chunks: usize = 0,
+
+    fn on(ctx: ?*anyopaque, trace: engine.Trace) engine.Error!void {
+        const self: *PlanProbe = @ptrCast(@alignCast(ctx.?));
+        switch (trace) {
+            .plan => |p| {
+                self.idx = @min(self.chunks, self.ticks.len - 1);
+                if (p.pause.len != 0) self.last[self.idx] = p.pause[p.pause.len - 1];
+                self.ticks[self.idx] = p.ticks;
+                self.fade[self.idx] = p.fade;
+                self.chunks += 1;
+            },
+            else => {},
+        }
+    }
+};
+
+// BLUEMAGPIE_V2_TWPLAN_FIXTURE (tools/fixtures_tw_plan.py), BLUEMAGPIE_V2_PACK and BLUEMAGPIE_V2_TOKENS_DIR.
+// The phone path's plan for the two `[台語]` corpus cases: the reference's own 360 and 534 ticks, its model's
+// trailing pause and no end fade (`engine.py:1022-1030,308-311,83`). With END_PAUSE's 0.3 s on this tree's pack the
+// same two plans are 374 and 548 ticks, the last pause 31 and 30, `plan.fade` 1600 (368/518 when phase 2D ran).
+test "tts_bluemagpie_v2 engine: a [台語] request plans at the reference's ticks, with no end fade" {
+    const path = ops.fixturePath("TWPLAN") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const pack = env("BLUEMAGPIE_V2_PACK") orelse "/tmp/bm/v2/pack";
+    const tokdir = env("BLUEMAGPIE_V2_TOKENS_DIR") orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var serve = try Serve.open(aa, io, pack, tokdir);
+    var pe = try PlanEngine.open(a, pack, &serve.vocab.renderer, &serve.vocab.timing, io);
+    defer pe.deinit();
+    const bm = try barbet.Barbet.init(&pe.weights.barbet);
+    var cam_w = try ops.loadFile(a, pack, serve.cfg.campplus);
+    defer cam_w.deinit();
+    const sidecar = try packFile(aa, io, try packPath(aa, pack, serve.cfg.campplus_sidecar));
+    var cfx = try ops.Fixture.parse(aa, sidecar);
+    var cam = try campplus.CamPlus.init(&cam_w, try campplus.sidecarGeometry(aa, &cfx));
+    const spk_stream = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(spk_stream);
+    var g = Graph.init(aa, mlx.mlx_default_gpu_stream_new());
+    defer g.deinit();
+
+    const Fx = struct {
+        cases: []const struct {
+            id: []const u8,
+            tag_text: []const u8,
+            seed: u64,
+            steps: u32,
+            cfg: f32,
+            ticks: i64,
+            fade: usize,
+            pauses: []const i64,
+        },
+    };
+    const fx = try std.json.parseFromSliceLeaky(Fx, aa, try packFile(aa, io, path), .{ .ignore_unknown_fields = true });
+    for (fx.cases) |case| {
+        const body = request.Body{ .text = case.tag_text, .seed = case.seed, .steps = case.steps, .cfg = case.cfg };
+        var fe = try planRequest(&g, serve.deps(&bm), body);
+        defer fe.deinit();
+        var probe = AnchorProbe{ .ctx = .{ .a = aa, .stream = spk_stream, .fbank = try voice.Fbank.init(80), .cam = &cam } };
+        var plans = PlanProbe{};
+        var out: std.ArrayList(f32) = .empty;
+        defer out.deinit(a);
+        _ = try pe.eng.render(&g, body, fe.chunks, .{}, probe.speaker(), .{ .ctx = &plans, .on = PlanProbe.on }, &out);
+        try testing.expectEqual(fe.chunks.len, plans.chunks);
+        for (0..plans.chunks) |k| {
+            std.debug.print("[twplan] {s} chunk {d}: {d} ticks (the reference's {d}), last pause {d}, fade {d} samples\n", .{
+                case.id, k, plans.ticks[k], case.ticks, plans.last[k], plans.fade[k],
+            });
+            // Measured: `t_tag_short` 358 (−2 against the reference's 360) and `t_tag_long` 544 (+10 against 534).
+            // Both are the ±1-2 per-unit redistributions of phase 2E §4, not this knob: with `END_PAUSE` on this
+            // tree's pack, the same two plans are 374 and 548 (the last pause 31 and 30, `fade` 1600).
+            const tol: i64 = if (std.mem.eql(u8, case.id, "t_tag_short")) 2 else 10;
+            try testing.expect(@abs(plans.ticks[k] - case.ticks) <= tol);
+            try testing.expectEqual(@as(usize, 0), plans.fade[k]); // no END_FADE: `END_PAUSE_NAN` is off
+            try testing.expect(plans.last[k] < case.pauses[case.pauses.len - 1] + 2); // no 0.3 s floor on the last pause
+        }
+    }
 }

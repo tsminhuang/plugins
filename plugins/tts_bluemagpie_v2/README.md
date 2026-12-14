@@ -40,8 +40,8 @@ Anything else is refused by name, and so is a present field of the wrong JSON ty
 | `no_reference` | `anchor` | not `anchor`, `prior` or `none` |
 | `duration` | none | not a number, 0 or less, or above 300 s |
 | `fit` | `auto` | not `auto`, `fill` or `max` |
-| `tail_guidance` | `"1.0:0.2"` | not a string, not `off` or `none`, or not `scale:seconds` with the scale in (0, 20] and the seconds in 0 to 5 |
-| `end_pause` | 0.3 | not `off` or `none`, not a number, or outside 0 to 10 s |
+| `tail_guidance` | `"1.0:0.2"` (none for a `[台語]` request) | not a string, not `off` or `none`, or not `scale:seconds` with the scale in (0, 20] and the seconds in 0 to 5 |
+| `end_pause` | 0.3 (none for a `[台語]` request) | not `off` or `none`, not a number, or outside 0 to 10 s |
 | `speed` | 1.0 | not a number, or any value but 1.0 |
 | `response_format` | `wav` | any value but `wav` |
 | `voice`, `ref_audio`, `ref_text`, `reference`, `continuity`, `prompt`, `embedding`, `tempo` | — | always: this plugin does not run the reference's recording path |
