@@ -68,13 +68,18 @@ pub const Geometry = struct {
     /// The last transit, folded with the projection's `out_nonlinear` BatchNorm (`DTDNN.py:88-95`).
     transit3: Conv,
 
-    /// The sidecar's two lists, which `geometry` allocates and `plugin.zig`'s `unload` releases; every other field is
-    /// a value. `CamPlus.geo` is a copy of this struct and aliases both slices.
+    /// Every name the sidecar stated, which `geometry` copies and `plugin.zig`'s `unload` releases, together with
+    /// the two lists: the fixture the sidecar was parsed from is gone by the time `CamPlus.init` or a forward reads a
+    /// name, so the names cannot alias it. `CamPlus.geo` is a copy of this struct and aliases the same allocations.
     pub fn deinit(self: *Geometry, a: std.mem.Allocator) void {
-        a.free(self.fcm);
-        a.free(self.layers);
+        freeConvs(a, self.fcm);
+        freeConvs(a, self.layers);
+        freeConv(a, self.tdnn);
+        freeConv(a, self.transit3);
         self.fcm = &.{};
         self.layers = &.{};
+        self.tdnn = .{ .weight = "", .bias = "" };
+        self.transit3 = .{ .weight = "", .bias = "" };
     }
 };
 
@@ -453,23 +458,23 @@ fn report(name: []const u8, got: []const f32, want: []const f32, bound: f32) !vo
     try testing.expect(d <= bound);
 }
 
-/// A nested `[weight, bias]` of names.
-fn convValue(v: std.json.Value) Error!Conv {
+/// A nested `[weight, bias]` of names, copied into `a`: the fixture the sidecar was parsed from does not outlive
+/// the geometry (`plugin.zig`'s `campplusGeometry` deinits it on return, and `fcmConv` reads the names per forward).
+fn convValue(a: std.mem.Allocator, v: std.json.Value) Error!Conv {
     const pair = switch (v) {
         .array => |it| it.items,
         else => return error.BadFixture,
     };
     if (pair.len != 2) return error.BadFixture;
-    return .{
-        .weight = switch (pair[0]) {
-            .string => |s| s,
-            else => return error.BadFixture,
-        },
-        .bias = switch (pair[1]) {
-            .string => |s| s,
-            else => return error.BadFixture,
-        },
+    const weight = switch (pair[0]) {
+        .string => |s| s,
+        else => return error.BadFixture,
     };
+    const bias = switch (pair[1]) {
+        .string => |s| s,
+        else => return error.BadFixture,
+    };
+    return .{ .weight = try a.dupe(u8, weight), .bias = try a.dupe(u8, bias) };
 }
 
 fn convList(a: std.mem.Allocator, v: std.json.Value) Error![]Conv {
@@ -478,9 +483,25 @@ fn convList(a: std.mem.Allocator, v: std.json.Value) Error![]Conv {
         else => return error.BadFixture,
     };
     const out = try a.alloc(Conv, items.len);
-    errdefer a.free(out);
-    for (items, 0..) |item, i| out[i] = try convValue(item);
+    for (items, 0..) |item, i| {
+        out[i] = convValue(a, item) catch |err| {
+            freeConvs(a, out[0..i]);
+            a.free(out);
+            return err;
+        };
+    }
     return out;
+}
+
+/// One copied pair back to `a` (an empty bias is the empty slice, never an allocation).
+fn freeConv(a: std.mem.Allocator, c: Conv) void {
+    if (c.weight.len != 0) a.free(@constCast(c.weight));
+    if (c.bias.len != 0) a.free(@constCast(c.bias));
+}
+
+fn freeConvs(a: std.mem.Allocator, convs: []const Conv) void {
+    for (convs) |c| freeConv(a, c);
+    a.free(convs);
 }
 
 fn intValue(v: std.json.Value) Error!u32 {
@@ -503,22 +524,26 @@ fn geometry(a: std.mem.Allocator, fx: *ops.Fixture) Error!Geometry {
         .object => |o| o,
         else => return error.BadFixture,
     };
-    // The two lists are allocated before anything else can refuse, so a sidecar that fails after them frees them
-    // here instead of leaving them to a caller that never receives the geometry.
+    // The two lists and the two folded convs are copied before anything else can refuse, so a sidecar that fails
+    // after them frees them here instead of leaving them to a caller that never receives the geometry.
     const fcm = try convList(a, obj.get("fcm") orelse return error.BadFixture);
-    errdefer a.free(fcm);
+    errdefer freeConvs(a, fcm);
     const layers = try convList(a, obj.get("layers") orelse return error.BadFixture);
-    errdefer a.free(layers);
+    errdefer freeConvs(a, layers);
     var geo = Geometry{
         .bn_eps = try fx.number("geometry", "bn_eps"),
         .seg_len = try intValue(obj.get("seg_len") orelse return error.BadFixture),
         .dilations = undefined,
         .splits = undefined,
         .fcm = fcm,
-        .tdnn = try convValue(obj.get("tdnn") orelse return error.BadFixture),
+        .tdnn = try convValue(a, obj.get("tdnn") orelse return error.BadFixture),
         .layers = layers,
-        .transit3 = try convValue(obj.get("transit3") orelse return error.BadFixture),
+        .transit3 = try convValue(a, obj.get("transit3") orelse return error.BadFixture),
     };
+    errdefer {
+        freeConv(a, geo.tdnn);
+        freeConv(a, geo.transit3);
+    }
     const dils = switch (obj.get("dilations") orelse return error.BadFixture) {
         .array => |it| it.items,
         else => return error.BadFixture,
@@ -645,5 +670,56 @@ test "tts_bluemagpie_v2 campplus: the encoder matches onnxruntime stage by stage
         ops.free(kv.value);
         a.free(kv.key);
         try testing.expectError(error.MissingTensor, CamPlus.init(&w, geo));
+    }
+}
+
+// The load's own pattern (`plugin.zig`'s `campplusGeometry`): the sidecar is parsed into a `Fixture` that is freed on
+// return, so the geometry has to own the names a forward looks up. The pack's real chunk waveforms come from the
+// reference beside the engine fixture: `wav_anchor` is a first chunk (3.08 s, rendered once with no voice and then
+// embedded, `engine.py:970-977`), `wav_long` is that chunk four times over (12.3 s, near the default `max_chars` 60).
+test "tts_bluemagpie_v2 campplus: the geometry outlives its fixture, and a real chunk embeds" {
+    const path = ops.fixturePath("CAMPPLUS") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    var fx = try ops.Fixture.open(a, path);
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadFixture;
+    const wname = try a.dupe(u8, try fx.text(null, "weights"));
+    defer a.free(wname);
+    var geo = try geometry(a, &fx);
+    defer geo.deinit(a);
+
+    const labels = [_][]const u8{ "anchor", "long" };
+    var wavs: [labels.len][]f32 = undefined;
+    var wants: [labels.len][]f32 = undefined;
+    var key: [64]u8 = undefined;
+    for (labels, 0..) |label, i| {
+        wavs[i] = try a.dupe(f32, (try fx.tensor("inputs", try fmt(&key, "wav_{s}", .{label}))).data);
+        wants[i] = try a.dupe(f32, (try fx.tensor("outputs", try fmt(&key, "embedding_{s}", .{label}))).data);
+    }
+    defer for (wavs) |w| a.free(w);
+    defer for (wants) |w| a.free(w);
+
+    // The fixture dies here, as it does when `campplusGeometry` returns; then the load allocates the tables it keeps,
+    // which is where the freed sidecar's arena gets handed out again.
+    fx.deinit();
+    {
+        const churn = try a.alloc(u8, 16 << 20);
+        defer a.free(churn);
+        @memset(churn, 0xaa);
+    }
+
+    var w = try ops.loadFile(a, path[0..slash], wname);
+    defer w.deinit();
+    try ops.touch(&w);
+    const model = try CamPlus.init(&w, geo);
+
+    const s = mlx.mlx_default_gpu_stream_new();
+    var g = Graph.init(a, s);
+    defer g.deinit();
+    const fbank = try voice.Fbank.init(80);
+    for (labels, 0..) |label, i| {
+        const wav = try g.fromSlice(f32, wavs[i], &.{@intCast(wavs[i].len)});
+        const got = try ops.readF32(&g, try model.forward(&g, try g.expandDims(try fbank.forward(&g, wav), 0)));
+        defer a.free(got);
+        try report(label, got, wants[i], 1e-5);
     }
 }

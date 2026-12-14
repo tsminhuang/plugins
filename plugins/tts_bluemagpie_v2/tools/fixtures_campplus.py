@@ -2,6 +2,7 @@
 """The fixture of `campplus.zig`: the CAM++ encoder end to end against ONNX Runtime, and its stages.
 
     fixtures_campplus.py <out directory> [--onnx <campplus.onnx>] [--converter <tools/onnx_to_safetensors.py>]
+                         [--engine <engine.json>]
 
 The reference is `renderer-v2/spk.py:15-30` at `458703a485`: a 16 kHz mono f32 waveform through torchaudio's Kaldi
 fbank (80 bins, dither 0), the per-utterance column mean subtracted, ONNX Runtime on the CPU, then the embedding
@@ -36,6 +37,7 @@ def main(argv):
     ap.add_argument("out", type=Path)
     ap.add_argument("--onnx", type=Path, default=Path("/tmp/bm/v2/campplus/campplus.onnx"))
     ap.add_argument("--converter", type=Path, default=Path(__file__).with_name("onnx_to_safetensors.py"))
+    ap.add_argument("--engine", type=Path, default=None, help="an engine fixture's engine.json, for the anchor chunk")
     a = ap.parse_args(argv)
 
     out = a.out
@@ -92,6 +94,12 @@ def main(argv):
         ("w1000", waveform(20261216, 10.0), None),
         ("w300_silent", waveform(20261217, 3.0), (8000, 16000)),
     ]
+    # The two waveforms a real request embeds, from the reference's own recording beside the engine fixture.
+    if a.engine is not None:
+        recorded = np.asarray(json.loads(a.engine.read_text())["cases"][0]["out_before_watermark"], np.float32)
+        cases.append(("anchor", torch.from_numpy(recorded), None))
+        cases.append(("long", torch.from_numpy(np.tile(recorded, 4)), None))
+
     inputs, outputs = {}, {}
     for name, wav, _quiet in cases:
         f = fbank(wav)
