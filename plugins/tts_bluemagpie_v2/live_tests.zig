@@ -15,4 +15,5 @@ comptime {
     _ = @import("heads.zig");
     _ = @import("campplus.zig");
     _ = @import("engine.zig");
+    _ = @import("plugin.zig");
 }
