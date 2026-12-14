@@ -78,7 +78,8 @@ pub fn causalDwConv(g: *Graph, x: Array, w: Array, b: ?Array, dilation: c_int) E
 /// The Fourier features of an ODE time `t [...]`: `freq_i = exp(-ln(theta) * i / (half - 1))` for `i < half`,
 /// `phase = t * freq * scale`, `[sin(phase), cos(phase)]` on a new last axis, `2 * half` wide. The renderer passes
 /// `(16, 10000, 1000)` (`renderer-v2/model_v2.py:70-73`), the voice prior `(32, 1000, 1000)`
-/// (`renderer-v5/voice_prior.py:47`), the timing flow `(d / 2, 10000, 1000)` (`renderer-v6/timing_flow.py:38-39`).
+/// (`renderer-v5/voice_prior.py:47`). The timing flow spaces its frequencies by `d / 2` instead of `half - 1`
+/// (`renderer-v6/timing_flow.py:38-39`) and builds its own in `timing.zig`.
 pub fn fourier(g: *Graph, t: Array, half: usize, theta: f32, scale: f32) Error!Array {
     const freqs = try g.a.alloc(f32, half);
     defer g.a.free(freqs);
@@ -92,9 +93,10 @@ pub fn fourier(g: *Graph, t: Array, half: usize, theta: f32, scale: f32) Error!A
     return g.concat(&.{ sn, cs }, -1);
 }
 
-/// `x` as host f32, row-major: evaluates it, narrows a wider dtype.
+/// `x` as host f32, row-major: evaluates it, narrows a wider dtype, and copies a strided view first, because its
+/// buffer is read raw.
 pub fn readF32(g: *Graph, x: Array) Error![]f32 {
-    const w = try g.astype(x, .float32);
+    const w = try g.contiguous(try g.astype(x, .float32));
     try mlx.check(mlx.mlx_array_eval(w));
     const n: usize = @intCast(mlx.mlx_array_size(w));
     const d = mlx.mlx_array_data_float32(w) orelse return error.MlxError;

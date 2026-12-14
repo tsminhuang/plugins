@@ -18,6 +18,11 @@ comptime {
     _ = @import("decode_plan.zig");
     _ = @import("score_plan.zig");
     _ = @import("voice_plan.zig");
+    _ = @import("barbet_plan.zig");
+    _ = @import("flow_plan.zig");
+    _ = @import("timing_plan.zig");
+    _ = @import("watermark_plan.zig");
+    _ = @import("heads_plan.zig");
 }
 
 pub const sample_rate = 16000;

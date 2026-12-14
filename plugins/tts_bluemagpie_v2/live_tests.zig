@@ -8,4 +8,9 @@ comptime {
     _ = @import("decode.zig");
     _ = @import("score.zig");
     _ = @import("voice.zig");
+    _ = @import("barbet.zig");
+    _ = @import("flow.zig");
+    _ = @import("timing.zig");
+    _ = @import("watermark.zig");
+    _ = @import("heads.zig");
 }
