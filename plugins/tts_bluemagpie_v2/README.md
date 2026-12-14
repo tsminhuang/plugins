@@ -10,7 +10,7 @@ built in serves this family, and a pack of another family that states this type 
 by its missing fields. `renderer.safetensors` is the file whose presence makes the pack complete.
 `tools/convert_pack.py` writes the pack's `config.json`, `vocab.json` and weight files from the gated
 `OpenFormosa/BlueMagpie-TTS-v2` bundle and the Barbet release; the `tools/pack_*.py` scripts write
-the tables. The plugin needs mlx-serve 26.11.4 or later.
+the tables. The plugin needs mlx-serve 26.11.4 or later; 26.12.2 and 26.12.4 served it here.
 
 The chain is the reference's: pkuseg's character CRF and its postag pass for words, the Mandarin
 dictionary and G2P FST, the English lexicon with its letter-to-phone n-best head, the Tâi-lô tables,
@@ -138,11 +138,24 @@ exactly. Three lines are not scored: the two all-Taiwanese ones (`t_tag_short`, 
 `tailo`, whose one Taiwanese word Whisper writes as `大家好`. It writes Taiwanese as Mandarin
 sound-alikes or paraphrases.
 
-Parity with the torch reference on the real weights, as the maximum absolute difference: timing,
-score and flow heads 5.7e-6, 5.7e-6 and 6e-6; the iSTFT decoder at most 1.22e-4; the full engine
-output 2.02e-5; the watermark 2.5e-7. The Barbet encoder is 1.44 from the torch bf16 weights (bf16
-rounding) and about 1e-6 from their f32. The text front end matches the reference's own fixtures
-exactly on the corpus.
+Parity with the torch reference (`OpenFormosa/BlueMagpie-TTS-v2` at `458703a`, run on the CPU), as
+the maximum absolute difference on the fixtures of real weights: timing head 6.2e-6, score encoder
+5.7e-6, flow renderer 6.3e-6, iSTFT decoder 1.2e-4, CAM++ 2.3e-5, watermark 9e-7. The Barbet encoder
+is the one part that does not meet the reference at floating-point rounding: its states are 1.0 to
+1.4 from torch's bf16 states and 1.1 to 2.7 from its float32 states (cosine 0.997 to 0.9997), where
+the reference's own bf16 and float32 states are 0.8 to 2.3 apart. The noise streams are torch's own,
+to 2.4e-7.
+
+On 42 requests rendered end to end, the text front end equals the reference's calls: chunks, prompt
+ids, phones, tokens, spans and pauses. The timing plan comes next. It rounds and thresholds its head's
+outputs, so a pause appears or vanishes when a logit moves by a few thousandths, and the reference's
+plan moves the same way when its Barbet runs in float32: on one 100-character text that changes 71
+of 178 units and 86 ticks in all, the units and ticks the plugin differs by. Where the plan is equal,
+the anchor waveform's cosine with the reference's is 0.96 to 0.9996. Audio lengths are within 0.1 s
+of the reference's on 34 of the 42 requests and within 6 % on all of them. The speaker embedding's
+cosine is 0.99 at the median, and the mel similarity 0.855 to 0.969, against 0.866 to 0.881 between
+two seeds of the reference itself. The plugin's output is another reading in the same voice, not the
+reference's samples.
 
 ## Not measured
 
