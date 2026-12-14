@@ -84,6 +84,22 @@ pub fn build(b: *std.Build) void {
     req_root.linkSystemLibrary("mlxc", .{});
     req_root.addRPath(.{ .cwd_relative = frameworks });
     for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| req_root.linkFramework(fw, .{});
+    // `zig build measure-step -- <pack> <body json> [grant MiB]`: the plugin's load/step/encode on one body.
+    const step_root = b.createModule(.{
+        .root_source_file = b.path("measure_step.zig"),
+        .target = root.resolved_target.?,
+        .optimize = root.optimize,
+        .link_libc = true,
+        .imports = live_imports,
+    });
+    const step_measure = b.addExecutable(.{ .name = "measure-step", .root_module = step_root });
+    step_root.addLibraryPath(.{ .cwd_relative = frameworks });
+    step_root.linkSystemLibrary("mlxc", .{});
+    step_root.addRPath(.{ .cwd_relative = frameworks });
+    for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| step_root.linkFramework(fw, .{});
+    b.step("measure-step", "Build zig-out/bin/measure-step, the plugin's load/step/encode on one body")
+        .dependOn(&b.addInstallArtifact(step_measure, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
+
     b.step("measure-request", "Build zig-out/bin/measure-request, one chunk's peak against its audio length")
         .dependOn(&b.addInstallArtifact(req_measure, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
 }

@@ -777,7 +777,7 @@ const testing = std.testing;
 
 /// A `PackDir` over a real directory: the load reads its configs through `dir` and its weights through paths under
 /// `ctx.model_dir`, so both point at this root (`abi/common.zig:77-114`).
-const FsDir = struct {
+pub const FsDir = struct {
     root: []const u8,
 
     fn io() std.Io {
@@ -789,7 +789,7 @@ const FsDir = struct {
         return std.fmt.bufPrint(buf, "{s}/{s}", .{ self.root, rel }) catch null;
     }
 
-    fn packDir(self: *const FsDir) abi.PackDir {
+    pub fn packDir(self: *const FsDir) abi.PackDir {
         return .{ .ctx = @constCast(self), .exists = exists, .read = read, .safetensors_header = header, .list = list, .file_bytes = fileBytes };
     }
 
