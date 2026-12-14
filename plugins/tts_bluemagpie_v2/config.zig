@@ -25,6 +25,8 @@ comptime {
     _ = @import("heads_plan.zig");
     _ = @import("control.zig");
     _ = @import("pkuseg.zig");
+    _ = @import("taiwanese.zig");
+    _ = @import("english.zig");
 }
 
 pub const sample_rate = 16000;
