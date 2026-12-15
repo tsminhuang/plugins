@@ -23,6 +23,49 @@ The released weights are gated, so the plugin ships no fixture. `scripts/build.s
 runs the MLX-free tests, then builds the dylib; `scripts/check.sh tts_bluemagpie_v2 --model <pack dir>`
 runs the conformance suite and the parse against a pack.
 
+## Building a pack
+
+No repository holds a pack, so build one. `hf download` needs a token that the gate of
+`OpenFormosa/BlueMagpie-TTS-v2` admits. The commands below built the pack of the `Measured`
+section. `W` is a scratch directory, `T` the `tools/` of this folder and `P` the pack directory.
+
+    hf download OpenFormosa/BlueMagpie-TTS-v2 --revision 7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0 --local-dir $W/torch
+    hf download OpenFormosa/barbet-1b-structured-sft --revision 25f6d3f1b6e0ce24e14c6f57ea12fc5d461df521 --local-dir $W/barbet
+    echo 25f6d3f1b6e0ce24e14c6f57ea12fc5d461df521 > $W/barbet/resolved_commit.txt
+    git init $W/repo && git -C $W/repo remote add origin https://github.com/OpenFormosa/BlueMagpie-TTS-v2.git
+    git -C $W/repo fetch --depth 1 origin 458703a48557e323c15956ba1819e5e9877a9567
+    git -C $W/repo worktree add --detach $W/ref 458703a48557e323c15956ba1819e5e9877a9567
+    uv venv --python 3.12 $W/.venv
+    uv pip install --python $W/.venv/bin/python torch safetensors numpy dragonmapper spacy-pkuseg==1.0.2 hanziconv transformers tokenizers
+    uv pip install --python $W/.venv/bin/python --target $W/py-onnx onnx
+    PY=$W/.venv/bin/python; PKG=$W/.venv/lib/python3.12/site-packages; B=$W/torch; M=$B/third_party/mfa_mandarin
+    export BLUEMAGPIE_V2_REPO=$W/ref
+    PKUSEG_HOME=$W/pkuseg-home $PY -c "from spacy_pkuseg import config; from spacy_pkuseg.download import download_model; [download_model(config.model_urls[n], config.pkuseg_home, config.model_hash[n], progress=False) for n in ('spacy_ontonotes', 'postag')]"
+    $PY $T/pack_elasticity.py $P/tables --bundle $B
+    $PY $T/pack_english.py $P/tables/english --bundle $B
+    $PY $T/pack_mandarin.py --bundle $B --out $P/tables/mandarin
+    $PY $T/pack_pkuseg.py $P/tables/pkuseg --home $W/pkuseg-home --pkg $PKG
+    $PY $T/pack_rec.py $P/tables/rec --bundle $B
+    $PY $T/pack_taiwanese.py $P/tables/taiwanese --bundle $B
+    $PY $T/pack_g2p_zh.py $P/tables/g2p_zh --repo $W/ref --model-dir $M/g2p/mandarin_taiwan_mfa --acoustic $M/acoustic/meta.json
+    PYTHONPATH=$W/py-onnx $PY $T/convert_pack.py $B --barbet $W/barbet --out $P
+
+Four things that the docstrings leave out:
+
+- `convert_pack.py` runs the code of the reference to compute `vocab.json`, so it needs a checkout
+  of the reference in `BLUEMAGPIE_V2_REPO`. `pack_g2p_zh.py` takes the checkout as `--repo`.
+  Without it, its sidecar records an empty revision.
+- The Barbet folder holds `resolved_commit.txt` with the sha of its revision. The loader of the
+  reference reads it.
+- Python is 3.12. `pack_pkuseg.py` writes tables that the reference made with Python 3.12 and
+  Unicode 15.0, as its docstring says.
+- The last command runs `convert_pack.py`, and it needs `onnx` for `campplus.onnx` only. The
+  other arguments replace defaults that name directories of another machine.
+
+The pkuseg models come from the downloader of their package, which checks the hash of each zip it
+downloads. The result holds 56 files and 4,791,632,491 bytes. `mlx-serve` finds it at
+`<model dir>/<org>/<name>`.
+
 ## Request fields
 
 The body is one flat JSON object. `model` and `stream` are the host's keys and are not read here.
