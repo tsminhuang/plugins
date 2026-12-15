@@ -56,7 +56,7 @@ import sys
 from pathlib import Path
 
 BUNDLE_REV = "7b54570fb8b4b06a77b065fb71a3a970d1f6a8a0"
-BARBET_REV = "25f6d3f16e0ce24e14c6f57ae12fc5d461f521"
+BARBET_REV = "25f6d3f1b6e0ce24e14c6f57ea12fc5d461df521"
 REF_REV = "458703a485"
 SAFETENSORS_META = {"format": "pt"}
 
