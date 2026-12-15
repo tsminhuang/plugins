@@ -27,6 +27,9 @@ const mlx = kit.mlx;
 const ops = @import("ops.zig");
 pub const config = @import("config.zig");
 const request = @import("request.zig");
+
+/// Shown at install and in Settings.
+pub const version = "0.1.0";
 const engine = @import("engine.zig");
 const frontend = @import("frontend.zig");
 const plan = @import("engine_plan.zig");
